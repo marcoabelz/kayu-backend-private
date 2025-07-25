@@ -4,6 +4,7 @@ import datetime
 import os
 from helpers.scheduler import start_scheduler
 
+
 files = {"video": ["production.mp4", "top-angle-landscape.mp4", "top-angle-potrait.mp4"], "image": []}
 
 model_version = "v3"

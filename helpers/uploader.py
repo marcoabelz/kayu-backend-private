@@ -1,12 +1,16 @@
 import datetime
 import os
 import shutil
+from dotenv import load_dotenv
+
+# Load environment variables from .env file
+load_dotenv()
 
 def upload_today_errors():
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     source_folder = f"errors/{today}"
-    destination_folder = "/home/abel-linux/Pictures"
-    
+    destination_folder = os.getenv("DESTINATION_UPLOAD")
+
     if not os.path.exists(source_folder):
         print(f"[UPLOAD] No source folder upload for today: {source_folder}")
         return
