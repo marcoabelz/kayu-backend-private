@@ -30,6 +30,7 @@ camera = None
 lock = threading.Lock()
 clients = []
 frontend_url = os.getenv("FRONTEND_URL", "*")
+running_port = int(os.getenv("RUNNING_PORT", "8000"))
 
 # ===================== CAMERA =====================
 def get_camera():
@@ -48,8 +49,8 @@ def save_reject(annotated_frame, prediction, confidence):
     meta_path = os.path.join(save_dir, f"{timestamp}.json")
 
     cv2.imwrite(img_path, annotated_frame)
-    while not os.path.exists(img_path):
-        time.sleep(0.1)
+    # while not os.path.exists(img_path):
+    #     time.sleep(0.1)
 
     metadata = {
         "timestamp": datetime.datetime.now().isoformat(),
@@ -70,7 +71,42 @@ async def notify_clients(event: dict):
             await client.send_text(data)
         except Exception:
             pass 
+tracked_ids = set()
+# def generate_frames():
+#     cam = get_camera()
+#     while True:
+#         with lock:
+#             success, frame = cam.read()
+#         if not success:
+#             break
 
+#         results = model.predict(frame, conf=0.8, verbose=False)[0]
+#         annotated_frame = results.plot()
+
+#         prediction = "unknown"
+#         confidence = 0.0
+#         if len(results.boxes) > 0:
+#             top_box = results.boxes[0]
+#             prediction = model.names[int(top_box.cls[0])]
+#             confidence = float(top_box.conf[0])
+
+#         # Save and notify if reject detected
+#         if prediction.lower() == "reject":
+#             date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
+#             event = {
+#                 "id": datetime.datetime.now().strftime("%Y%m%d%H%M%S"),
+#                 "status": "FAIL",
+#                 "title": "Reject Detected",
+#                 "description": f"Prediction={prediction} (conf={confidence:.2f})",
+#                 "timestamp": datetime.datetime.now().isoformat(),
+#                 "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
+#             }
+#             asyncio.run(notify_clients(event))
+
+#         _, buffer = cv2.imencode('.jpg', annotated_frame)
+#         frame_bytes = buffer.tobytes()
+#         yield (b'--frame\r\n'
+#                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 def generate_frames():
     cam = get_camera()
     while True:
@@ -79,34 +115,33 @@ def generate_frames():
         if not success:
             break
 
-        results = model.predict(frame, conf=0.8, verbose=False)[0]
+        # tracking mode biar ada object id
+        results = model.track(frame, persist=True, conf=0.8, verbose=False)[0]
         annotated_frame = results.plot()
 
-        prediction = "unknown"
-        confidence = 0.0
-        if len(results.boxes) > 0:
-            top_box = results.boxes[0]
-            prediction = model.names[int(top_box.cls[0])]
-            confidence = float(top_box.conf[0])
+        for box in results.boxes:
+            prediction = model.names[int(box.cls[0])]
+            confidence = float(box.conf[0])
+            obj_id = int(box.id[0]) if box.id is not None else None
 
-        # Save and notify if reject detected
-        if prediction.lower() == "reject":
-            date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
-            event = {
-                "id": datetime.datetime.now().strftime("%Y%m%d%H%M%S"),
-                "status": "FAIL",
-                "title": "Reject Detected",
-                "description": f"Prediction={prediction} (conf={confidence:.2f})",
-                "timestamp": datetime.datetime.now().isoformat(),
-                "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
-            }
-            asyncio.run(notify_clients(event))
+            # hanya ambil reject
+            if prediction.lower() == "reject" and obj_id not in tracked_ids:
+                tracked_ids.add(obj_id)
+                date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
+                event = {
+                    "id": timestamp,
+                    "status": "FAIL",
+                    "title": "Reject Detected",
+                    "description": f"Prediction={prediction} (conf={confidence:.2f})",
+                    "timestamp": datetime.datetime.now().isoformat(),
+                    "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
+                }
+                asyncio.run(notify_clients(event))
 
         _, buffer = cv2.imencode('.jpg', annotated_frame)
         frame_bytes = buffer.tobytes()
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-
 
 # ===================== FASTAPI =====================
 app = FastAPI()
@@ -165,9 +200,9 @@ async def websocket_endpoint(websocket: WebSocket):
 if __name__ == "__main__":
     # Run in API mode if --api argument is provided
     if "--api" in sys.argv:
-        print("🚀 Running API mode on http://0.0.0.0:8000")
+        print("🚀 Running API mode on http://0.0.0.0:{running_port}")
         start_scheduler()
-        uvicorn.run("predict:app", host="0.0.0.0", port=8000, reload=True)
+        uvicorn.run("predict:app", host="0.0.0.0", port=running_port, reload=True)
     else:
         # Run in webcam mode
         start_scheduler()
