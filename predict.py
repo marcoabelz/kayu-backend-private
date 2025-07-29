@@ -29,6 +29,7 @@ model = YOLO(f"models/ripe/ripe_{model_version}.{sub_version}.pt")
 camera = None
 lock = threading.Lock()
 clients = []
+frontend_url = os.getenv("FRONTEND_URL", "*")
 
 # ===================== CAMERA =====================
 def get_camera():
@@ -68,7 +69,7 @@ async def notify_clients(event: dict):
         try:
             await client.send_text(data)
         except Exception:
-            pass  # Ignore broken clients
+            pass 
 
 def generate_frames():
     cam = get_camera()
@@ -88,7 +89,7 @@ def generate_frames():
             prediction = model.names[int(top_box.cls[0])]
             confidence = float(top_box.conf[0])
 
-        # Simpan dan kirim event jika REJECT
+        # Save and notify if reject detected
         if prediction.lower() == "reject":
             date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
             event = {
@@ -106,9 +107,9 @@ def generate_frames():
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 
+
 # ===================== FASTAPI =====================
 app = FastAPI()
-frontend_url = os.getenv("FRONTEND_URL", "*")
 
 app.add_middleware(
     CORSMiddleware,
@@ -118,6 +119,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# This line mounts the static files directory for serving error images (FRONTEND)
 app.mount("/errors", StaticFiles(directory="errors"), name="errors")
 
 @app.get("/api/video_feed")
@@ -153,18 +155,21 @@ async def websocket_endpoint(websocket: WebSocket):
     clients.append(websocket)
     try:
         while True:
-            await asyncio.sleep(5)  # Keep alive
+            # Keep the connection alive
+            await asyncio.sleep(5)  
     except WebSocketDisconnect:
         clients.remove(websocket)
 
+
 # ===================== ENTRY =====================
 if __name__ == "__main__":
+    # Run in API mode if --api argument is provided
     if "--api" in sys.argv:
         print("🚀 Running API mode on http://0.0.0.0:8000")
+        start_scheduler()
         uvicorn.run("predict:app", host="0.0.0.0", port=8000, reload=True)
     else:
-        # mode kamera lokal
-        from helpers.scheduler import start_scheduler
+        # Run in webcam mode
         start_scheduler()
         cam = get_camera()
         while True:

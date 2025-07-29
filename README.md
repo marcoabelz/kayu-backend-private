@@ -30,7 +30,9 @@ To run the `predict.py` script, follow these steps:
    Execute the script using:
 
    ```bash
-   python predict.py
+   python predict.py 
+   or
+   python predict.py --api **API MODE**
    ```
 
 5. **View Results**  
