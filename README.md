@@ -30,12 +30,31 @@ To run the `predict.py` script, follow these steps:
    Execute the script using:
 
    ```bash
-   python predict.py
+   python predict.py 
+   or
+   python predict.py --api **API MODE**
    ```
 
 5. **View Results**  
    - The results will be saved in the `test_result/` directory under the corresponding type (`images` or `video`).
    - For webcam predictions, the output will be displayed in real-time.
+
+## Capture Mode & Auto-Send to Pipeline
+
+While running the script in webcam mode, you can press the **`C` key** to capture the current frame.
+
+When pressed:
+- The frame will be saved into the `/errors/YYYY-MM-DD/` folder.
+- A text metadata file will also be saved with:
+  - Timestamp
+  - Image path
+  - AI prediction result
+  - Confidence score
+  
+   This is useful for collecting edge cases or errors to improve your dataset and model over time.
+
+- Captured image and metadata will also be **automatically sent** to the pipeline endpoint defined in your `.env` as `DESTINATION_UPLOAD`.
+
 
 ---
 

@@ -1,110 +1,216 @@
-from ultralytics import YOLO
-import cv2
-import datetime
+import sys
 import os
+import datetime
+import json
+import glob
+import threading
+import asyncio
+import cv2
+import time
+import numpy as np
+from ultralytics import YOLO
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+from dotenv import load_dotenv
 from helpers.scheduler import start_scheduler
 
-
+# ===================== INIT =====================
+load_dotenv()
 files = {"video": ["production.mp4", "top-angle-landscape.mp4", "top-angle-potrait.mp4"], "image": []}
-
 model_version = "v3"
-sub_version = "5" # "v?.?"
-test_type = "webcam"  #"video" # "image", "video" or "webcam"
+sub_version = "5"
+test_type = "webcam"
 file_index = None
 
-if(file_index is None and test_type != "webcam"):
-    file_name= ""
-    source = f"dataset/test/{test_type}/"
-if(test_type== "webcam"):
-    file_name= ""
-    source = 0
-else :
-    file_name= files[test_type][file_index]
-    source = f"dataset/test/{test_type}/{file_name}"
-
 model = YOLO(f"models/ripe/ripe_{model_version}.{sub_version}.pt")
+camera = None
+lock = threading.Lock()
+clients = []
+frontend_url = os.getenv("FRONTEND_URL", "*")
+running_port = int(os.getenv("RUNNING_PORT", "8000"))
 
-cap = cv2.VideoCapture(0)  # webcam
+# ===================== CAMERA =====================
+def get_camera():
+    global camera
+    if camera is None or not camera.isOpened():
+        camera = cv2.VideoCapture(0)
+    return camera
 
-# APScheduler 
-start_scheduler()
+def save_reject(annotated_frame, prediction, confidence):
+    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+    save_dir = os.path.join("errors", date_folder)
+    os.makedirs(save_dir, exist_ok=True)
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        break
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    img_path = os.path.join(save_dir, f"{timestamp}.jpg")
+    meta_path = os.path.join(save_dir, f"{timestamp}.json")
 
-    # Copy raw frame for capture purpose
-    raw_frame = frame.copy()
+    cv2.imwrite(img_path, annotated_frame)
+    # while not os.path.exists(img_path):
+    #     time.sleep(0.1)
 
-    # ROI Box in center
-    h, w, _ = frame.shape
-    roi_size = 350
-    x1 = w//2 - roi_size//2
-    y1 = h//2 - roi_size//2
-    x2 = x1 + roi_size
-    y2 = y1 + roi_size
+    metadata = {
+        "timestamp": datetime.datetime.now().isoformat(),
+        "image_path": img_path,
+        "prediction": prediction,
+        "confidence": round(confidence, 2)
+    }
+    with open(meta_path, "w") as f:
+        json.dump(metadata, f, indent=2)
 
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)  # ROI Box
+    return date_folder, timestamp
 
-    # YOLO Prediction 
-    results = model.predict(raw_frame, conf=0.8, verbose=False)[0]
-    annotated_frame = results.plot()
+async def notify_clients(event: dict):
+    await asyncio.sleep(0.2)
+    data = json.dumps(event)
+    for client in clients:
+        try:
+            await client.send_text(data)
+        except Exception:
+            pass 
+tracked_ids = set()
+# def generate_frames():
+#     cam = get_camera()
+#     while True:
+#         with lock:
+#             success, frame = cam.read()
+#         if not success:
+#             break
 
-    cv2.imshow("YOLO with ROI", annotated_frame)
+#         results = model.predict(frame, conf=0.8, verbose=False)[0]
+#         annotated_frame = results.plot()
 
-    key = cv2.waitKey(1)
-    if key == ord('q'):
-        break
-    elif key == ord('c'):  # Capture button
-        timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
-        timestamp_metadata = datetime.datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+#         prediction = "unknown"
+#         confidence = 0.0
+#         if len(results.boxes) > 0:
+#             top_box = results.boxes[0]
+#             prediction = model.names[int(top_box.cls[0])]
+#             confidence = float(top_box.conf[0])
 
-        # Create capture per day directory if it doesn't exist
-        date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-        capture_directory = f"errors/{date_folder}"
-        os.makedirs(capture_directory, exist_ok=True)
+#         # Save and notify if reject detected
+#         if prediction.lower() == "reject":
+#             date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
+#             event = {
+#                 "id": datetime.datetime.now().strftime("%Y%m%d%H%M%S"),
+#                 "status": "FAIL",
+#                 "title": "Reject Detected",
+#                 "description": f"Prediction={prediction} (conf={confidence:.2f})",
+#                 "timestamp": datetime.datetime.now().isoformat(),
+#                 "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
+#             }
+#             asyncio.run(notify_clients(event))
 
-        # Save image and metadata
-        img_filename = f"errors/{date_folder}/{timestamp}.jpg"
-        txt_filename = f"errors/{date_folder}/{timestamp}.txt"
+#         _, buffer = cv2.imencode('.jpg', annotated_frame)
+#         frame_bytes = buffer.tobytes()
+#         yield (b'--frame\r\n'
+#                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+def generate_frames():
+    cam = get_camera()
+    while True:
+        with lock:
+            success, frame = cam.read()
+        if not success:
+            break
 
-        # Save with bounding box
-        cv2.imwrite(img_filename, annotated_frame)
+        # tracking mode biar ada object id
+        results = model.track(frame, persist=True, conf=0.8, verbose=False)[0]
+        annotated_frame = results.plot()
 
-        # Get the prediction results from the last model run
-        prediction = "unknown"
-        confidence = 0.0
-        if len(results.boxes) > 0:
-            top_box = results.boxes[0]
-            prediction = model.names[int(top_box.cls[0])]
-            confidence = float(top_box.conf[0])
+        for box in results.boxes:
+            prediction = model.names[int(box.cls[0])]
+            confidence = float(box.conf[0])
+            obj_id = int(box.id[0]) if box.id is not None else None
 
-        # Write metadata to text file
-        with open(txt_filename, "w") as f:
-            f.write(f"timestamp: {timestamp_metadata}\n")
-            f.write(f"image_path: {img_filename}\n")
-            f.write(f"ai_prediction: {prediction}\n")
-            f.write(f"ai_confidence: {confidence:.2f}\n")
+            # hanya ambil reject
+            if prediction.lower() == "reject" and obj_id not in tracked_ids:
+                tracked_ids.add(obj_id)
+                date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
+                event = {
+                    "id": timestamp,
+                    "status": "FAIL",
+                    "title": "Reject Detected",
+                    "description": f"Prediction={prediction} (conf={confidence:.2f})",
+                    "timestamp": datetime.datetime.now().isoformat(),
+                    "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
+                }
+                asyncio.run(notify_clients(event))
 
-        print(f"✅ Captured at {timestamp}, saved to {img_filename}")
-        print(f"📄 Metadata saved to {txt_filename}")
+        _, buffer = cv2.imencode('.jpg', annotated_frame)
+        frame_bytes = buffer.tobytes()
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 
+# ===================== FASTAPI =====================
+app = FastAPI()
 
-cap.release()
-cv2.destroyAllWindows()
-
-model.predict(
-    source=source,
-    conf=0.8,
-    show=True if test_type == "images" else True,
-    save=True,
-    save_txt=False,
-    save_conf=False,
-    name=f"{model_version}.{sub_version}",
-    project=f"test_result/{test_type}/{file_name}",
-    exist_ok=True,
-    line_width=3,
-    device="cpu",
-    # stream=True ## stream using camera
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[frontend_url],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
 )
+
+# This line mounts the static files directory for serving error images (FRONTEND)
+app.mount("/errors", StaticFiles(directory="errors"), name="errors")
+
+@app.get("/api/video_feed")
+def video_feed():
+    return StreamingResponse(generate_frames(),
+                             media_type="multipart/x-mixed-replace; boundary=frame")
+
+@app.get("/api/rejects_today")
+def get_rejects_today():
+    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+    folder_path = os.path.join("errors", date_folder)
+    if not os.path.exists(folder_path):
+        return []
+
+    events = []
+    files = glob.glob(os.path.join(folder_path, "*.json"))
+    for idx, meta_file in enumerate(files, 1):
+        with open(meta_file, "r") as f:
+            meta = json.load(f)
+        events.append({
+            "id": str(idx),
+            "status": "FAIL",
+            "title": "Reject Detected",
+            "description": f"Prediction={meta['prediction']} (conf={meta['confidence']})",
+            "timestamp": meta['timestamp'],
+            "image_url": f"errors/{date_folder}/{os.path.basename(meta['image_path'])}"
+        })
+    return events
+
+@app.websocket("/ws/rejects")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    clients.append(websocket)
+    try:
+        while True:
+            # Keep the connection alive
+            await asyncio.sleep(5)  
+    except WebSocketDisconnect:
+        clients.remove(websocket)
+
+
+# ===================== ENTRY =====================
+if __name__ == "__main__":
+    # Run in API mode if --api argument is provided
+    if "--api" in sys.argv:
+        print("🚀 Running API mode on http://0.0.0.0:{running_port}")
+        start_scheduler()
+        uvicorn.run("predict:app", host="0.0.0.0", port=running_port, reload=True)
+    else:
+        # Run in webcam mode
+        start_scheduler()
+        cam = get_camera()
+        while True:
+            _, frame = cam.read()
+            cv2.imshow("Camera", frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+        cam.release()
+        cv2.destroyAllWindows()

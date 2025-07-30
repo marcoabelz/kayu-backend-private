@@ -22,3 +22,5 @@ def upload_today_errors():
             shutil.copy2(source_path, destination_path)
             print(f"[UPLOAD] Uploading {source_path}...")
     print(f"[UPLOAD] Done uploading files from {source_folder} to {destination_folder}")
+    shutil.rmtree(source_folder) #Delete the source folder after upload
+    print(f"[UPLOAD] Deleted folder {source_folder}")

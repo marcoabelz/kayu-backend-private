@@ -1,4 +1,0 @@
-timestamp: 2025-07-24T18:29:42
-image_path: errors/2025-07-24/2025-07-24_182942.jpg
-ai_prediction: Reject
-ai_confidence: 0.91
