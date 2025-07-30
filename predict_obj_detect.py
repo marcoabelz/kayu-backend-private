@@ -2,27 +2,27 @@ import sys
 import os
 from ultralytics import YOLO
 
+# --- Default values ---
 params = {
     "model_size": "m",
     "model_version": "v1",
-    "test_type": "webcam",
+    "test_type": "image",  # "webcam", "image", or "video"
     "conf": 0.8,
     "show": True,
     "device": "cpu",
     "source": None,
 }
 
+# --- Manual parser: handle input like `key:=value` ---
 for arg in sys.argv[1:]:
     if ":=" in arg:
         key, value = arg.split(":=", 1)
         key = key.strip()
         value = value.strip()
-
-        if key in ["conf"]:
+        if key == "conf":
             value = float(value)
-        elif key in ["show"]:
+        elif key == "show":
             value = value.lower() == "true"
-
         if key in params:
             params[key] = value
         else:
@@ -36,13 +36,11 @@ show = params["show"]
 device = params["device"]
 custom_source = params["source"]
 
-files = {"image": []}
-file_index = None
-
+# --- Penentuan sumber (source) ---
 if custom_source is not None:
     source = custom_source
     if os.path.isdir(source):
-        file_name = ""
+        file_name = ""  # folder, tidak satu file
         print(f"[INFO] Memproses semua gambar di folder: {source}")
     else:
         file_name = os.path.basename(source)
@@ -52,17 +50,16 @@ elif test_type == "webcam":
     file_name = ""
     print("[INFO] Menggunakan webcam sebagai input.")
 else:
-    if file_index is None or len(files["image"]) == 0:
-        raise ValuTeError("file_index harus diatur dan files['image'] tidak boleh kosong jika test_type == 'image'")
-    file_name = files["image"][file_index]
-    source = f"dataset/test/image/{file_name}"
+    raise ValueError("Source input harus diberikan jika bukan webcam.")
 
+# --- Load model ---
 model_path = f"models/release_model/ripe_{model_size}_{model_version}.pt"
 if not os.path.exists(model_path):
     raise FileNotFoundError(f"Model tidak ditemukan di path: {model_path}")
 
 model = YOLO(model_path)
 
+# --- Predict ---
 model.predict(
     source=source,
     conf=conf,
@@ -76,3 +73,4 @@ model.predict(
     line_width=3,
     device=device,
 )
+
