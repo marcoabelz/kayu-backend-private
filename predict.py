@@ -39,29 +39,39 @@ def get_camera():
         camera = cv2.VideoCapture(0)
     return camera
 
-def save_reject(annotated_frame, prediction, confidence):
+def save_result(annotated_frame, prediction, confidence, status):
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    save_dir = os.path.join("errors", date_folder)
-    os.makedirs(save_dir, exist_ok=True)
+    base_dir = 'captures'
+    results_dir = os.path.join(base_dir, "results", date_folder)
+    os.makedirs(results_dir, exist_ok=True)
 
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    img_path = os.path.join(save_dir, f"{timestamp}.jpg")
-    meta_path = os.path.join(save_dir, f"{timestamp}.json")
+    img_path_results = os.path.join(results_dir, f"{timestamp}.jpg")
+    meta_path_results = os.path.join(results_dir, f"{timestamp}.json")
 
-    cv2.imwrite(img_path, annotated_frame)
-    # while not os.path.exists(img_path):
-    #     time.sleep(0.1)
-
+    cv2.imwrite(img_path_results, annotated_frame)
     metadata = {
         "timestamp": datetime.datetime.now().isoformat(),
-        "image_path": img_path,
+        "image_path": img_path_results,
         "prediction": prediction,
-        "confidence": round(confidence, 2)
+        "confidence": round(confidence, 2),
+        "status": status
     }
-    with open(meta_path, "w") as f:
+    with open(meta_path_results, "w") as f:
         json.dump(metadata, f, indent=2)
 
+    # kalau reject → simpan ke errors juga
+    if status == "FAIL":
+        errors_dir = os.path.join(base_dir, "errors", date_folder)
+        os.makedirs(errors_dir, exist_ok=True)
+        img_path_errors = os.path.join(errors_dir, f"{timestamp}.jpg")
+        meta_path_errors = os.path.join(errors_dir, f"{timestamp}.json")
+        cv2.imwrite(img_path_errors, annotated_frame)
+        with open(meta_path_errors, "w") as f:
+            json.dump(metadata, f, indent=2)
+
     return date_folder, timestamp
+
 
 async def notify_clients(event: dict):
     await asyncio.sleep(0.2)
@@ -72,41 +82,6 @@ async def notify_clients(event: dict):
         except Exception:
             pass 
 tracked_ids = set()
-# def generate_frames():
-#     cam = get_camera()
-#     while True:
-#         with lock:
-#             success, frame = cam.read()
-#         if not success:
-#             break
-
-#         results = model.predict(frame, conf=0.8, verbose=False)[0]
-#         annotated_frame = results.plot()
-
-#         prediction = "unknown"
-#         confidence = 0.0
-#         if len(results.boxes) > 0:
-#             top_box = results.boxes[0]
-#             prediction = model.names[int(top_box.cls[0])]
-#             confidence = float(top_box.conf[0])
-
-#         # Save and notify if reject detected
-#         if prediction.lower() == "reject":
-#             date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
-#             event = {
-#                 "id": datetime.datetime.now().strftime("%Y%m%d%H%M%S"),
-#                 "status": "FAIL",
-#                 "title": "Reject Detected",
-#                 "description": f"Prediction={prediction} (conf={confidence:.2f})",
-#                 "timestamp": datetime.datetime.now().isoformat(),
-#                 "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
-#             }
-#             asyncio.run(notify_clients(event))
-
-#         _, buffer = cv2.imencode('.jpg', annotated_frame)
-#         frame_bytes = buffer.tobytes()
-#         yield (b'--frame\r\n'
-#                b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
 def generate_frames():
     cam = get_camera()
     while True:
@@ -125,16 +100,17 @@ def generate_frames():
             obj_id = int(box.id[0]) if box.id is not None else None
 
             # hanya ambil reject
+            status = "FAIL" if prediction.lower() == "reject" else "PASS"
             if prediction.lower() == "reject" and obj_id not in tracked_ids:
                 tracked_ids.add(obj_id)
-                date_folder, timestamp = save_reject(annotated_frame, prediction, confidence)
+                date_folder, timestamp = save_result(annotated_frame, prediction, confidence, status)
                 event = {
                     "id": timestamp,
-                    "status": "FAIL",
-                    "title": "Reject Detected",
+                    "status": status,
+                    "title": f"{status} Detected",
                     "description": f"Prediction={prediction} (conf={confidence:.2f})",
                     "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"/errors/{date_folder}/{timestamp}.jpg"
+                    "image_url": f"captures/results/{date_folder}/{timestamp}.jpg"
                 }
                 asyncio.run(notify_clients(event))
 
@@ -154,18 +130,19 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# This line mounts the static files directory for serving error images (FRONTEND)
-app.mount("/errors", StaticFiles(directory="errors"), name="errors")
+# This line mounts the static files directory for serving captures images (FRONTEND)
+app.mount("/captures", StaticFiles(directory="captures"), name="captures")
 
 @app.get("/api/video_feed")
 def video_feed():
     return StreamingResponse(generate_frames(),
                              media_type="multipart/x-mixed-replace; boundary=frame")
 
-@app.get("/api/rejects_today")
-def get_rejects_today():
+@app.get("/api/results_today")
+def get_results_today():
+    base_dir = 'captures'
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    folder_path = os.path.join("errors", date_folder)
+    folder_path = os.path.join(base_dir, "results", date_folder)
     if not os.path.exists(folder_path):
         return []
 
@@ -176,15 +153,16 @@ def get_rejects_today():
             meta = json.load(f)
         events.append({
             "id": str(idx),
-            "status": "FAIL",
-            "title": "Reject Detected",
+            "status": meta.get("status", "PASS"),
+            "title": f"{meta['status']} Detected",
             "description": f"Prediction={meta['prediction']} (conf={meta['confidence']})",
             "timestamp": meta['timestamp'],
-            "image_url": f"errors/{date_folder}/{os.path.basename(meta['image_path'])}"
+            "image_url": f"{base_dir}/results/{date_folder}/{os.path.basename(meta['image_path'])}"
         })
     return events
 
-@app.websocket("/ws/rejects")
+
+@app.websocket("/ws/results")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     clients.append(websocket)
