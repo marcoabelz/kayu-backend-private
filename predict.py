@@ -38,6 +38,7 @@ else:
 
 # Load YOLO model
 model = YOLO(f"models/ripe/ripe_{model_version}.{sub_version}.pt")
+print(model, "Model Loaded")
 if device == 'cuda':
     model.to(device).half()
 else:
@@ -131,32 +132,13 @@ def capture_frames():
         time.sleep(0.005)  # small delay to reduce CPU usage
 
 def process_frames():
-    """Process frames using YOLO tracking and push annotated results to queue"""
-    processed_ids = set()
+    """Process frames using YOLO detection (no tracking) and push annotated results to queue"""
     while True:
         if not frame_queue.empty():
             frame = frame_queue.get()
-            results = model.track(frame, persist=True, conf=0.8, verbose=False, device=device)[0]
+            results = model.predict(frame, conf=0.8, verbose=False, device=device)[0]
             annotated_frame = results.plot()
             annotated_frame = draw_roi(annotated_frame)
-
-            for box in results.boxes:
-                track_id = int(box.id[0]) if box.id is not None else None
-                if track_id is None or track_id in processed_ids:
-                    continue
-                prediction = model.names[int(box.cls[0])]
-                confidence = float(box.conf[0])
-                status = "FAIL" if prediction.lower() == "reject" else "PASS"
-                date_folder, timestamp = save_result(annotated_frame, prediction, confidence, status)
-                event_queue.put({
-                    "id": timestamp,
-                    "status": status,
-                    "title": f"{status} Detected",
-                    "description": f"Prediction={prediction} (conf={confidence:.2f})",
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                })
-                processed_ids.add(track_id)
 
             _, buffer = cv2.imencode('.jpg', annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
             if not result_queue.full():
