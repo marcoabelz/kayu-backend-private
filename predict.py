@@ -44,7 +44,6 @@ CLS_MODEL_VERSION = os.getenv("CLS_MODEL_VERSION", "cls_v1")
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.75"))
 VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
 
-
 DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
 CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
 
@@ -136,6 +135,17 @@ def save_result(annotated_frame, prediction, confidence, status, manual_capture=
     }
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
+
+    # --- jika FAIL, salin juga ke folder errors ---
+    if status == "FAIL":
+        errors_dir = os.path.join("captures", "errors", date_folder)
+        os.makedirs(errors_dir, exist_ok=True)
+        err_img_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
+        err_meta_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
+        cv2.imwrite(err_img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        with open(err_meta_path, "w") as ef:
+            json.dump(meta, ef, indent=2)
+
     return date_folder, timestamp
 
 def capture_frames():
@@ -165,7 +175,6 @@ def classify_new_objects():
             time.sleep(0.001)
             continue
         frame, det_results = detect_queue.get()
-        now = time.time()
 
         for box in det_results.boxes:
             track_id = int(box.id[0]) if box.id is not None else None
