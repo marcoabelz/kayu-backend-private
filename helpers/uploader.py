@@ -8,7 +8,7 @@ load_dotenv()
 
 def upload_today_errors():
     today = datetime.datetime.now().strftime("%Y-%m-%d")
-    source_folder = f"errors/{today}"
+    source_folder = f"captures/errors/{today}"
     destination_folder = os.getenv("DESTINATION_UPLOAD")
 
     if not os.path.exists(source_folder):
