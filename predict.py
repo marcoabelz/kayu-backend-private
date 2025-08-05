@@ -1,13 +1,11 @@
-import sys
 import os
+import cv2
+import time
 import datetime
 import json
 import glob
 import threading
 import asyncio
-import cv2
-import time
-import numpy as np
 import uvicorn
 import logging
 import torch
@@ -17,52 +15,67 @@ from fastapi.responses import StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
-from helpers.scheduler import start_scheduler
 from queue import Queue
+from helpers.scheduler import start_scheduler
 
 # ===================== INIT =====================
 logging.getLogger("ultralytics").setLevel(logging.WARNING)
 load_dotenv()
 
-files = {"video": ["production.mp4", "top-angle-landscape.mp4", "top-angle-potrait.mp4"], "image": []}
-model_version = "v3"
-sub_version = "5"
+for folder in ["captures", os.path.join("captures", "results"), os.path.join("captures", "errors")]:
+    os.makedirs(folder, exist_ok=True)
 
-# Select device automatically
-if torch.cuda.is_available():
-    device = 'cuda'
-    print("GPU detected, using CUDA (half precision)")
-else:
-    device = 'cpu'
-    print("No GPU detected, using CPU")
-
-# Load YOLO model
-# model = YOLO(f"models/release_model/ripe_n_det_v1.pt")
-model = YOLO(f"models/ripe/ripe_{model_version}.{sub_version}.pt")
-print(model, "Model Loaded")
-if device == 'cuda':
-    model.to(device).half()
-else:
-    model.to(device)
-
-# Camera settings from .env
 CAMERA_WIDTH = int(os.getenv("CAMERA_WIDTH", "320"))
 CAMERA_HEIGHT = int(os.getenv("CAMERA_HEIGHT", "240"))
 CAMERA_FPS = int(os.getenv("CAMERA_FPS", "30"))
+FRONTEND_URL = os.getenv("FRONTEND_URL", "*")
+RUNNING_PORT = int(os.getenv("RUNNING_PORT", "8000"))
 
+BORDER_THICKNESS = int(os.getenv("BORDER_THICKNESS", "2"))
+FONT_SCALE = float(os.getenv("FONT_SCALE", "0.7"))
+FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "2"))
+
+ROI_SCALE = float(os.getenv("ROI_SCALE", "0.7"))
+
+MODEL_SIZE = os.getenv("MODEL_SIZE", "n")
+MODEL_VERSION = os.getenv("MODEL_VERSION", "det_v1")
+CLS_MODEL_SIZE = os.getenv("CLS_MODEL_SIZE", "m")
+CLS_MODEL_VERSION = os.getenv("CLS_MODEL_VERSION", "cls_v1")
+CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.75"))
+VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
+
+
+DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
+CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
+
+if not os.path.exists(DETECTION_MODEL_PATH):
+    raise FileNotFoundError(f"Model deteksi tidak ditemukan: {DETECTION_MODEL_PATH}")
+if not os.path.exists(CLASSIFY_MODEL_PATH):
+    raise FileNotFoundError(f"Model klasifikasi tidak ditemukan: {CLASSIFY_MODEL_PATH}")
+
+device = 'cuda' if torch.cuda.is_available() else 'cpu'
+print(f"Using device: {device}")
+
+detect_model = YOLO(DETECTION_MODEL_PATH)
+classify_model = YOLO(CLASSIFY_MODEL_PATH)
+if device == 'cuda':
+    detect_model.to(device).half()
+    classify_model.to(device).half()
+
+# ===================== QUEUES & STATE =====================
 camera = None
 lock = threading.Lock()
 clients = []
-frontend_url = os.getenv("FRONTEND_URL", "*")
-running_port = int(os.getenv("RUNNING_PORT", "8000"))
-
-frame_queue = Queue(maxsize=10)    # raw frames from camera
-result_queue = Queue(maxsize=5)    # processed (annotated) frames
+frame_queue = Queue(maxsize=5)
+detect_queue = Queue(maxsize=5)
+result_queue = Queue(maxsize=5)
 event_queue = Queue(maxsize=10)
 
-# ===================== CAMERA =====================
+track_history = {}          # track_id -> {"label": None, "votes": 0, "final": None}
+classified_labels = {}      # track_id -> (label, score)
+
+# ===================== FUNCTIONS =====================
 def get_camera():
-    """Initialize and return camera instance with predefined settings"""
     global camera
     if camera is None or not camera.isOpened():
         camera = cv2.VideoCapture(0)
@@ -73,115 +86,137 @@ def get_camera():
     return camera
 
 def draw_roi(frame):
-    """Draw a central ROI box with relative size"""
-    height, width = frame.shape[:2]
-    roi_scale = 0.8  # 80% of the smallest side of the frame
-    roi_size = int(min(width, height) * roi_scale)
-    x1 = (width - roi_size) // 2
-    y1 = (height - roi_size) // 2
-    x2 = x1 + roi_size
-    y2 = y1 + roi_size
+    h, w = frame.shape[:2]
+    roi_size = int(min(w, h) * ROI_SCALE)
+    x1, y1 = (w - roi_size) // 2, (h - roi_size) // 2
+    x2, y2 = x1 + roi_size, y1 + roi_size
     cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
     return frame
 
+def classify_crop(crop):
+    if crop.size == 0:
+        return None, 0.0
+    cls_result = classify_model.predict(crop, verbose=False)[0]
+    cls_name = cls_result.names[int(cls_result.probs.top1)]
+    score = float(cls_result.probs.top1conf)
+    return cls_name, score
+
+def draw_boxes(frame, results):
+    for box in results.boxes:
+        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+        label, score = "?", 0.0
+        track_id = int(box.id[0]) if box.id is not None else None
+        if track_id in classified_labels:
+            label, score = classified_labels[track_id]
+        color = (0, 0, 255) if "rej" in label.lower() else (0, 255, 0)
+        text = f"{label} ({score:.2f})"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
+        cv2.rectangle(frame, (x1, y1 - th - 5), (x1 + tw, y1), color, -1)
+        cv2.putText(frame, text, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, (255, 255, 255), FONT_THICKNESS)
+    return frame
+
 def save_result(annotated_frame, prediction, confidence, status, manual_capture=False):
-    """Save annotated frame and metadata to results folder, also save to errors if FAIL"""
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    base_dir = 'captures'
-    results_dir = os.path.join(base_dir, "results", date_folder)
+    results_dir = os.path.join("captures", "results", date_folder)
     os.makedirs(results_dir, exist_ok=True)
+    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+    suffix = "manual" if manual_capture else "auto"
 
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S")
-    suffix = 'manual' if manual_capture else 'auto'
-    img_path_results = os.path.join(results_dir, f"{timestamp}_{suffix}.jpg")
-    meta_path_results = os.path.join(results_dir, f"{timestamp}_{suffix}.json")
-
-    cv2.imwrite(img_path_results, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-    metadata = {
+    img_path = os.path.join(results_dir, f"{timestamp}_{suffix}.jpg")
+    meta_path = os.path.join(results_dir, f"{timestamp}_{suffix}.json")
+    cv2.imwrite(img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    meta = {
         "timestamp": datetime.datetime.now().isoformat(),
-        "image_path": img_path_results,
+        "image_path": img_path,
         "prediction": prediction,
         "confidence": round(confidence, 2),
         "status": status,
         "capture_type": suffix
     }
-    with open(meta_path_results, "w") as f:
-        json.dump(metadata, f, indent=2)
-
-    if status == "FAIL":
-        errors_dir = os.path.join(base_dir, "errors", date_folder)
-        os.makedirs(errors_dir, exist_ok=True)
-        img_path_errors = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
-        meta_path_errors = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
-        cv2.imwrite(img_path_errors, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        with open(meta_path_errors, "w") as f:
-            json.dump(metadata, f, indent=2)
-
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2)
     return date_folder, timestamp
 
-# ===================== BACKGROUND TASK =====================
 def capture_frames():
-    """Continuously capture frames from camera and push them to queue"""
     cam = get_camera()
     while True:
         with lock:
-            success, frame = cam.read()
-        if not success:
+            ret, frame = cam.read()
+        if not ret: 
             continue
         if not frame_queue.full():
             frame_queue.put(frame)
-        time.sleep(0.005)  # small delay to reduce CPU usage
+        time.sleep(0.001)
 
-def process_frames():
-    """Process frames using YOLO tracking and push annotated results to queue"""
-    processed_ids = set()
+def detect_objects():
     while True:
-        if not frame_queue.empty():
-            frame = frame_queue.get()
-            results = model.track(frame, persist=True, conf=0.6, verbose=False, device=device)[0]
-            annotated_frame = results.plot()
-            annotated_frame = draw_roi(annotated_frame)
+        if frame_queue.empty():
+            time.sleep(0.001)
+            continue
+        frame = frame_queue.get()
+        results = detect_model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
+        if not detect_queue.full():
+            detect_queue.put((frame, results))
 
-            for box in results.boxes:
-                track_id = int(box.id[0]) if box.id is not None else None
-                if track_id is None or track_id in processed_ids:
-                    continue
-                prediction = model.names[int(box.cls[0])]
-                confidence = float(box.conf[0])
-                status = "FAIL" if prediction.lower() == "reject" else "PASS"
-                date_folder, timestamp = save_result(annotated_frame, prediction, confidence, status)
+def classify_new_objects():
+    while True:
+        if detect_queue.empty():
+            time.sleep(0.001)
+            continue
+        frame, det_results = detect_queue.get()
+        now = time.time()
+
+        for box in det_results.boxes:
+            track_id = int(box.id[0]) if box.id is not None else None
+            if track_id is None:
+                continue
+
+            if track_id not in classified_labels:
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                crop = frame[y1:y2, x1:x2]
+                cls_name, score = classify_crop(crop)
+                if cls_name:
+                    classified_labels[track_id] = (cls_name, score)
+                    track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+            else:
+                cls_name, score = classified_labels[track_id]
+                if track_history[track_id]["label"] == cls_name:
+                    track_history[track_id]["votes"] += 1
+                else:
+                    track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+
+            if track_history[track_id]["votes"] >= VOTE_THRESHOLD and track_history[track_id]["final"] is None:
+                final_label = track_history[track_id]["label"]
+                track_history[track_id]["final"] = final_label
+                status = "FAIL" if "rej" in final_label.lower() else "PASS"
+                annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+                date_folder, timestamp = save_result(annotated_frame, final_label, score, status)
                 event_queue.put({
                     "id": timestamp,
                     "status": status,
                     "title": f"{status} Detected",
-                    "description": f"Prediction={prediction} (conf={confidence:.2f})",
+                    "description": f"Prediction={final_label} (conf={score:.2f})",
                     "timestamp": datetime.datetime.now().isoformat(),
                     "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg"
                 })
-                processed_ids.add(track_id)
 
-            _, buffer = cv2.imencode('.jpg', annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-            if not result_queue.full():
-                result_queue.put(buffer.tobytes())
-        else:
-            time.sleep(0.005)
+        annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+        if not result_queue.full():
+            result_queue.put(buffer.tobytes())
 
 def generate_frames():
-    """Generate MJPEG stream from processed frames"""
     while True:
         if not result_queue.empty():
-            frame_bytes = result_queue.get()
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
+            yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + result_queue.get() + b"\r\n")
         else:
-            time.sleep(0.005)
+            time.sleep(0.001)
 
 async def notify_clients():
-    """Send detection events to all connected websocket clients"""
     while True:
         if not event_queue.empty():
-            event = event_queue.get()
-            data = json.dumps(event)
+            data = json.dumps(event_queue.get())
             for client in clients[:]:
                 try:
                     await client.send_text(data)
@@ -193,7 +228,7 @@ async def notify_clients():
 app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[frontend_url],
+    allow_origins=[FRONTEND_URL],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -202,28 +237,23 @@ app.mount("/captures", StaticFiles(directory="captures"), name="captures")
 
 @app.on_event("startup")
 async def startup_event():
-    """Start background threads and websocket notification"""
     asyncio.create_task(notify_clients())
     threading.Thread(target=capture_frames, daemon=True).start()
-    threading.Thread(target=process_frames, daemon=True).start()
+    threading.Thread(target=detect_objects, daemon=True).start()
+    threading.Thread(target=classify_new_objects, daemon=True).start()
 
 @app.get("/api/video_feed")
 async def video_feed():
-    """Return MJPEG video feed"""
-    return StreamingResponse(generate_frames(),
-                             media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(generate_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
 
 @app.get("/api/results_today")
 async def get_results_today():
-    """Return all detection results for today"""
-    base_dir = 'captures'
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    folder_path = os.path.join(base_dir, "results", date_folder)
+    folder_path = os.path.join("captures", "results", date_folder)
     if not os.path.exists(folder_path):
         return []
     events = []
-    files = glob.glob(os.path.join(folder_path, "*.json"))
-    for idx, meta_file in enumerate(files, 1):
+    for idx, meta_file in enumerate(glob.glob(os.path.join(folder_path, "*.json")), 1):
         with open(meta_file, "r") as f:
             meta = json.load(f)
         events.append({
@@ -231,21 +261,19 @@ async def get_results_today():
             "status": meta.get("status", "PASS"),
             "title": f"{meta['status']} Detected",
             "description": f"Prediction={meta['prediction']} (conf={meta['confidence']})",
-            "timestamp": meta['timestamp'],
-            "image_url": f"{base_dir}/results/{date_folder}/{os.path.basename(meta['image_path'])}",
-            "capture_type": meta.get("capture_type", "auto")
+            "timestamp": meta["timestamp"],
+            "image_url": f"captures/results/{date_folder}/{os.path.basename(meta['image_path'])}",
+            "capture_type": meta.get("capture_type", "auto"),
         })
     return events
 
 @app.post("/api/capture_reject")
 async def capture_reject():
-    """Manually capture frame and save as reject"""
     cam = get_camera()
     with lock:
-        success, frame = cam.read()
-    if not success:
+        ret, frame = cam.read()
+    if not ret:
         return JSONResponse(content={"message": "Failed to capture frame"}, status_code=500)
-    
     annotated_frame = draw_roi(frame.copy())
     date_folder, timestamp = save_result(annotated_frame, "reject", 1.0, "FAIL", manual_capture=True)
     event_queue.put({
@@ -255,13 +283,12 @@ async def capture_reject():
         "description": "Prediction=reject (conf=1.00, manual capture)",
         "timestamp": datetime.datetime.now().isoformat(),
         "image_url": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
-        "capture_type": "manual"
+        "capture_type": "manual",
     })
     return JSONResponse(content={"message": "Reject frame captured"})
 
 @app.websocket("/ws/results")
 async def websocket_endpoint(websocket: WebSocket):
-    """Handle websocket connections for real-time detection results"""
     await websocket.accept()
     clients.append(websocket)
     try:
@@ -270,37 +297,21 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         clients.remove(websocket)
 
-# ===================== ENTRY =====================
 if __name__ == "__main__":
-    if "--api" in sys.argv:
-        print(f"🚀 Running API mode on http://0.0.0.0:{running_port}")
+    if "--api" in os.sys.argv:
+        print(f"🚀 Running API mode on http://0.0.0.0:{RUNNING_PORT}")
         start_scheduler()
-        uvicorn.run("predict:app", host="0.0.0.0", port=running_port)
+        uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT)
     else:
         start_scheduler()
         cam = get_camera()
         while True:
-            success, frame = cam.read()
-            if not success:
+            ret, frame = cam.read()
+            if not ret:
                 break
-            frame = draw_roi(frame)
-            cv2.imshow("Camera", frame)
+            cv2.imshow("Camera", draw_roi(frame))
             key = cv2.waitKey(1) & 0xFF
-            if key == ord('q'):
+            if key == ord("q"):
                 break
-            elif key == ord('c'):
-                annotated_frame = draw_roi(frame.copy())
-                date_folder, timestamp = save_result(annotated_frame, "reject", 1.0, "FAIL", manual_capture=True)
-                event_queue.put({
-                    "id": timestamp,
-                    "status": "FAIL",
-                    "title": "FAIL Detected (Manual)",
-                    "description": "Prediction=reject (conf=1.00, manual capture)",
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
-                    "capture_type": "manual"
-                })
-                print(f"Manual capture saved: captures/results/{date_folder}/{timestamp}_manual.jpg")
         cam.release()
         cv2.destroyAllWindows()
-# ===================== END OF FILE =====================
