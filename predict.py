@@ -1,22 +1,29 @@
-import os
-import cv2
-import time
-import datetime
-import json
-import glob
-import threading
 import asyncio
-import uvicorn
+import datetime
+import glob
+import json
 import logging
-import torch
-from ultralytics import YOLO
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
-from dotenv import load_dotenv
+import os
+import threading
+import time
 from queue import Queue
+
+import cv2
+import torch
+import uvicorn
+from dotenv import load_dotenv
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+from ultralytics import YOLO
+
 from helpers.scheduler import start_scheduler
+
+
+class TruckRequest(BaseModel):
+    truck_id: str
 
 # ===================== INIT =====================
 logging.getLogger("ultralytics").setLevel(logging.WARNING)
@@ -46,6 +53,7 @@ VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
 
 DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
 CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
+current_truck_id=None
 
 if not os.path.exists(DETECTION_MODEL_PATH):
     raise FileNotFoundError(f"Model deteksi tidak ditemukan: {DETECTION_MODEL_PATH}")
@@ -85,11 +93,11 @@ def get_camera():
     return camera
 
 def draw_roi(frame):
-    h, w = frame.shape[:2]
-    roi_size = int(min(w, h) * ROI_SCALE)
-    x1, y1 = (w - roi_size) // 2, (h - roi_size) // 2
-    x2, y2 = x1 + roi_size, y1 + roi_size
-    cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
+    # h, w = frame.shape[:2]
+    # roi_size = int(min(w, h) * ROI_SCALE)
+    # x1, y1 = (w - roi_size) // 2, (h - roi_size) // 2
+    # x2, y2 = x1 + roi_size, y1 + roi_size
+    # cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
     return frame
 
 def classify_crop(crop):
@@ -115,7 +123,8 @@ def draw_boxes(frame, results):
         cv2.putText(frame, text, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, (255, 255, 255), FONT_THICKNESS)
     return frame
 
-def save_result(annotated_frame, prediction, confidence, status, manual_capture=False):
+# MAIN FUNCTION FOR SCANNING RIPE
+def save_result(annotated_frame, prediction, confidence, status, manual_capture=False,truck_id=None, bounding_box=None):
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
     results_dir = os.path.join("captures", "results", date_folder)
     os.makedirs(results_dir, exist_ok=True)
@@ -131,7 +140,9 @@ def save_result(annotated_frame, prediction, confidence, status, manual_capture=
         "prediction": prediction,
         "confidence": round(confidence, 2),
         "status": status,
-        "capture_type": suffix
+        "capture_type": suffix,
+        "truck_id": truck_id,
+        "bounding_box": bounding_box
     }
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
@@ -199,15 +210,19 @@ def classify_new_objects():
                 final_label = track_history[track_id]["label"]
                 track_history[track_id]["final"] = final_label
                 status = "FAIL" if "rej" in final_label.lower() else "PASS"
+                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+
                 annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
-                date_folder, timestamp = save_result(annotated_frame, final_label, score, status)
+                date_folder, timestamp = save_result(annotated_frame, final_label, score, status, manual_capture=False, truck_id=current_truck_id, bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2})
                 event_queue.put({
                     "id": timestamp,
                     "status": status,
                     "title": f"{status} Detected",
-                    "description": f"Prediction={final_label} (conf={score:.2f})",
+                    "description": f"Prediction={final_label} (conf={score:.2f}, truck_id={current_truck_id})",
                     "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                    "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                    "capture_type": "auto",
+                    "truck_id": current_truck_id
                 })
 
         annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
@@ -276,6 +291,11 @@ async def get_results_today():
         })
     return events
 
+@app.post("/api/set_truck")
+async def set_truck(request: TruckRequest):
+    global current_truck_id
+    current_truck_id = request.truck_id
+
 @app.post("/api/capture_reject")
 async def capture_reject():
     cam = get_camera()
@@ -293,6 +313,7 @@ async def capture_reject():
         "timestamp": datetime.datetime.now().isoformat(),
         "image_url": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
         "capture_type": "manual",
+        "truck_id": current_truck_id
     })
     return JSONResponse(content={"message": "Reject frame captured"})
 
