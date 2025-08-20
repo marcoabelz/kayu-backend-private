@@ -20,6 +20,7 @@ from pydantic import BaseModel
 from ultralytics import YOLO
 
 from helpers.scheduler import start_scheduler
+from helpers.webhook import send_webhook
 
 
 class TruckRequest(BaseModel):
@@ -51,9 +52,13 @@ CLS_MODEL_VERSION = os.getenv("CLS_MODEL_VERSION", "cls_v1")
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.75"))
 VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
 
+ENABLE_WEBHOOK = os.getenv("ENABLE_WEBHOOK", "true").lower() == "true"
+
 DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
 CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
+
 current_truck_id=None
+main_loop = None
 
 if not os.path.exists(DETECTION_MODEL_PATH):
     raise FileNotFoundError(f"Model deteksi tidak ditemukan: {DETECTION_MODEL_PATH}")
@@ -215,7 +220,16 @@ def classify_new_objects():
 
                 annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
 
-                date_folder, timestamp = save_result(annotated_frame, final_label, score, status, manual_capture=False, truck_id=current_truck_id, bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2})
+                date_folder, timestamp = save_result(
+                    annotated_frame, 
+                    final_label, 
+                    score, 
+                    status, 
+                    manual_capture=False, 
+                    truck_id=current_truck_id, 
+                    bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
+                )
+
                 event_queue.put({
                     "id": timestamp,
                     "status": status,
@@ -226,6 +240,33 @@ def classify_new_objects():
                     "capture_type": "auto",
                     "truck_id": current_truck_id
                 })
+
+                # Payload for webhook
+                webhook_payload = {
+                    "timestamp": datetime.datetime.now().isoformat(),
+                    "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                    "prediction": final_label,
+                    "confidence": round(score, 2),
+                    "status": status,
+                    "capture_type": "auto",
+                    "truck_id": current_truck_id,
+                    "bounding_box": {
+                        "x_min": x1,
+                        "y_min": y1,
+                        "x_max": x2,
+                        "y_max": y2
+                    }
+                }
+
+                # Send webhook notification
+                print(f"ENABLED_WEBHOOK={ENABLE_WEBHOOK}")
+                print(f"main_loop={main_loop}")
+                if ENABLE_WEBHOOK and main_loop:
+                    print("Sending webhook...")
+                    asyncio.run_coroutine_threadsafe(
+                        send_webhook(webhook_payload),
+                        main_loop
+    )
 
         annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
         _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
@@ -263,6 +304,8 @@ app.mount("/captures", StaticFiles(directory="captures"), name="captures")
 
 @app.on_event("startup")
 async def startup_event():
+    global main_loop
+    main_loop = asyncio.get_running_loop()
     asyncio.create_task(notify_clients())
     threading.Thread(target=capture_frames, daemon=True).start()
     threading.Thread(target=detect_objects, daemon=True).start()
@@ -306,17 +349,55 @@ async def capture_reject():
     if not ret:
         return JSONResponse(content={"message": "Failed to capture frame"}, status_code=500)
     annotated_frame = draw_roi(frame.copy())
-    date_folder, timestamp = save_result(annotated_frame, "reject", 1.0, "FAIL", manual_capture=True)
+
+    height, width, _ = frame.shape
+    bounding_box = {
+        "x_min": 0,
+        "y_min": 0,
+        "x_max":width,
+        "y_max": height
+    }
+
+    date_folder, timestamp = save_result(
+        annotated_frame,
+        "Rej",
+        1.0,
+        "FAIL",
+        manual_capture=True,
+        truck_id=current_truck_id,
+        bounding_box=bounding_box
+    )
+
     event_queue.put({
         "id": timestamp,
         "status": "FAIL",
         "title": "FAIL Detected (Manual)",
-        "description": "Prediction=reject (conf=1.00, manual capture)",
+        "description": "Prediction=Rej (conf=1.00, manual capture)",
         "timestamp": datetime.datetime.now().isoformat(),
         "image_url": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
         "capture_type": "manual",
-        "truck_id": current_truck_id
+        "truck_id": current_truck_id,
+        "bounding_box": bounding_box
     })
+
+    # Payload for webhook
+    webhook_payload = {
+        "timestamp": datetime.datetime.now().isoformat(),
+        "image_path": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
+        "prediction": "Rej",
+        "confidence": 1.0,
+        "status": "FAIL",
+        "capture_type": "manual",
+        "truck_id": current_truck_id,
+        "bounding_box": bounding_box
+    }
+
+    if ENABLE_WEBHOOK and main_loop:
+        print("Sending manual reject webhook...")
+        asyncio.run_coroutine_threadsafe(
+            send_webhook(webhook_payload),
+            main_loop
+        )
     return JSONResponse(content={"message": "Reject frame captured"})
 
 @app.websocket("/ws/results")
