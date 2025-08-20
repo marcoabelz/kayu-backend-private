@@ -125,6 +125,7 @@ def draw_boxes(frame, results):
 
 # MAIN FUNCTION FOR SCANNING RIPE
 def save_result(annotated_frame, prediction, confidence, status, manual_capture=False,truck_id=None, bounding_box=None):
+
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
     results_dir = os.path.join("captures", "results", date_folder)
     os.makedirs(results_dir, exist_ok=True)
@@ -213,6 +214,7 @@ def classify_new_objects():
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
                 annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+
                 date_folder, timestamp = save_result(annotated_frame, final_label, score, status, manual_capture=False, truck_id=current_truck_id, bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2})
                 event_queue.put({
                     "id": timestamp,
