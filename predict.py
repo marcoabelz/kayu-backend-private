@@ -4,6 +4,7 @@ import glob
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from queue import Queue
@@ -19,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from ultralytics import YOLO
 
+from helpers.hikrobot_camera import HikrobotCamera
 from helpers.scheduler import start_scheduler
 from helpers.webhook import send_webhook
 
@@ -89,12 +91,15 @@ classified_labels = {}      # track_id -> (label, score)
 # ===================== FUNCTIONS =====================
 def get_camera():
     global camera
-    if camera is None or not camera.isOpened():
-        camera = cv2.VideoCapture(0)
-        camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
-        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
-        camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
-        camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    if camera is None:
+        camera = HikrobotCamera()
+        camera.connect()
+        # camera = cv2.VideoCapture(0)
+        # camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
+        # camera.set(cv2.CAP_PROP_FRAME_HEIGHT, CAMERA_HEIGHT)
+        # camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
+        # camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+
     return camera
 
 def draw_roi(frame):
@@ -106,12 +111,19 @@ def draw_roi(frame):
     return frame
 
 def classify_crop(crop):
-    if crop.size == 0:
+    if crop.size == 0 or crop.ndim != 3 or crop.shape[2] not in [1, 3]:
+        return None, 0.0 
+    try:
+        cls_result = classify_model.predict(crop, verbose=False)[0]
+        if cls_result.probs is None:
+            print("Warning: No probability data from prediction")
+            return None, 0.0
+        cls_name = cls_result.names[int(cls_result.probs.top1)]
+        score = float(cls_result.probs.top1conf)  
+        return cls_name, score
+    except Exception as e:
+        print(f"Error in classification: {e}")
         return None, 0.0
-    cls_result = classify_model.predict(crop, verbose=False)[0]
-    cls_name = cls_result.names[int(cls_result.probs.top1)]
-    score = float(cls_result.probs.top1conf)
-    return cls_name, score
 
 def draw_boxes(frame, results):
     for box in results.boxes:
@@ -169,8 +181,8 @@ def capture_frames():
     cam = get_camera()
     while True:
         with lock:
-            ret, frame = cam.read()
-        if not ret: 
+            frame = cam.grab_frame()
+        if frame is None: 
             continue
         if not frame_queue.full():
             frame_queue.put(frame)
@@ -188,97 +200,133 @@ def detect_objects():
 
 def classify_new_objects():
     while True:
-        if detect_queue.empty():
-            time.sleep(0.001)
-            continue
-        frame, det_results = detect_queue.get()
-
-        for box in det_results.boxes:
-            track_id = int(box.id[0]) if box.id is not None else None
-            if track_id is None:
+        try:
+            if detect_queue.empty():
+                time.sleep(0.001)
                 continue
+            
+            frame, det_results = detect_queue.get()
 
-            if track_id not in classified_labels:
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                crop = frame[y1:y2, x1:x2]
-                cls_name, score = classify_crop(crop)
-                if cls_name:
-                    classified_labels[track_id] = (cls_name, score)
-                    track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
-            else:
-                cls_name, score = classified_labels[track_id]
-                if track_history[track_id]["label"] == cls_name:
-                    track_history[track_id]["votes"] += 1
+            for box in det_results.boxes:
+                track_id = int(box.id[0]) if box.id is not None else None
+                if track_id is None:
+                    continue
+
+                if track_id not in classified_labels:
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                    crop = frame[y1:y2, x1:x2]
+                    cls_name, score = classify_crop(crop)
+                    if cls_name:
+                        classified_labels[track_id] = (cls_name, score)
+                        track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
                 else:
-                    track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+                    cls_name, score = classified_labels[track_id]
+                    if track_history[track_id]["label"] == cls_name:
+                        track_history[track_id]["votes"] += 1
+                    else:
+                        track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
 
-            if track_history[track_id]["votes"] >= VOTE_THRESHOLD and track_history[track_id]["final"] is None:
-                final_label = track_history[track_id]["label"]
-                track_history[track_id]["final"] = final_label
-                status = "FAIL" if "rej" in final_label.lower() else "PASS"
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+                if track_history[track_id]["votes"] >= VOTE_THRESHOLD and track_history[track_id]["final"] is None:
+                    final_label = track_history[track_id]["label"]
+                    track_history[track_id]["final"] = final_label
+                    status = "FAIL" if "rej" in final_label.lower() else "PASS"
+                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
-                annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+                    annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
 
-                date_folder, timestamp = save_result(
-                    annotated_frame, 
-                    final_label, 
-                    score, 
-                    status, 
-                    manual_capture=False, 
-                    truck_id=current_truck_id, 
-                    bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
-                )
+                    date_folder, timestamp = save_result(
+                        annotated_frame, 
+                        final_label, 
+                        score, 
+                        status, 
+                        manual_capture=False, 
+                        truck_id=current_truck_id, 
+                        bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
+                    )
 
-                event_queue.put({
-                    "id": timestamp,
-                    "status": status,
-                    "title": f"{status} Detected",
-                    "description": f"Prediction={final_label} (conf={score:.2f}, truck_id={current_truck_id})",
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                    "capture_type": "auto",
-                    "truck_id": current_truck_id
-                })
+                    event_queue.put({
+                        "id": timestamp,
+                        "status": status,
+                        "title": f"{status} Detected",
+                        "description": f"Prediction={final_label} (conf={score:.2f}, truck_id={current_truck_id})",
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                        "capture_type": "auto",
+                        "truck_id": current_truck_id
+                    })
 
-                # Payload for webhook
-                webhook_payload = {
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                    "prediction": final_label,
-                    "confidence": round(score, 2),
-                    "status": status,
-                    "capture_type": "auto",
-                    "truck_id": current_truck_id,
-                    "bounding_box": {
-                        "x_min": x1,
-                        "y_min": y1,
-                        "x_max": x2,
-                        "y_max": y2
+                    # Payload for webhook
+                    webhook_payload = {
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                        "prediction": final_label,
+                        "confidence": round(score, 2),
+                        "status": status,
+                        "capture_type": "auto",
+                        "truck_id": current_truck_id,
+                        "bounding_box": {
+                            "x_min": x1,
+                            "y_min": y1,
+                            "x_max": x2,
+                            "y_max": y2
+                        }
                     }
-                }
 
-                # Send webhook notification
-                print(f"ENABLED_WEBHOOK={ENABLE_WEBHOOK}")
-                print(f"main_loop={main_loop}")
-                if ENABLE_WEBHOOK and main_loop:
-                    print("Sending webhook...")
-                    asyncio.run_coroutine_threadsafe(
-                        send_webhook(webhook_payload),
-                        main_loop
-    )
+                    # Send webhook notification
+                    if ENABLE_WEBHOOK and main_loop:
+                        print("Sending webhook...")
+                        asyncio.run_coroutine_threadsafe(
+                            send_webhook(webhook_payload),
+                            main_loop
+                        )
 
-        annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
-        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        if not result_queue.full():
-            result_queue.put(buffer.tobytes())
+            # ✅ Selalu generate annotated frame untuk streaming
+            annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+            
+            # ✅ Resize frame kalo terlalu besar (untuk performance)
+            height, width = annotated_frame.shape[:2]
+            if width > 800:  # Resize kalo lebih dari 800px
+                scale = 800 / width
+                new_width = int(width * scale)
+                new_height = int(height * scale)
+                annotated_frame = cv2.resize(annotated_frame, (new_width, new_height))
+            
+            # ✅ Encode dengan quality lebih rendah untuk streaming
+            encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 60]  # Lower quality untuk streaming
+            _, buffer = cv2.imencode(".jpg", annotated_frame, encode_param)
+            
+            # ✅ Put ke result queue dengan timeout
+            try:
+                if result_queue.full():
+                    try:
+                        result_queue.get_nowait()  # Remove oldest frame
+                    except:
+                        pass
+                result_queue.put(buffer.tobytes())
+            except:
+                pass  # Skip jika queue full
+                
+        except Exception as e:
+            print(f"❌ Error in classify_new_objects: {e}")
+            time.sleep(0.1)
 
 def generate_frames():
+    """Fixed generator untuk streaming"""
     while True:
-        if not result_queue.empty():
-            yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + result_queue.get() + b"\r\n")
-        else:
-            time.sleep(0.001)
+        try:
+            if not result_queue.empty():
+                frame_bytes = result_queue.get()
+                yield (b"--frame\r\n"
+                       b"Content-Type: image/jpeg\r\n\r\n" + 
+                       frame_bytes + 
+                       b"\r\n")
+            else:
+                # ✅ Yield empty frame kalo queue kosong
+                time.sleep(0.01)  # Reduced sleep time
+                continue
+        except Exception as e:
+            print(f"❌ Error in generate_frames: {e}")
+            break
 
 async def notify_clients():
     while True:
@@ -293,6 +341,7 @@ async def notify_clients():
 
 # ===================== FASTAPI =====================
 app = FastAPI()
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[FRONTEND_URL],
@@ -305,15 +354,27 @@ app.mount("/captures", StaticFiles(directory="captures"), name="captures")
 @app.on_event("startup")
 async def startup_event():
     global main_loop
+    get_camera()
     main_loop = asyncio.get_running_loop()
     asyncio.create_task(notify_clients())
     threading.Thread(target=capture_frames, daemon=True).start()
     threading.Thread(target=detect_objects, daemon=True).start()
     threading.Thread(target=classify_new_objects, daemon=True).start()
 
+@app.on_event('shutdown')
+async def shutdown_event():
+    if camera: 
+        camera.disconnect()
+
 @app.get("/api/video_feed")
 async def video_feed():
-    return StreamingResponse(generate_frames(), media_type="multipart/x-mixed-replace; boundary=frame")
+    return StreamingResponse(generate_frames(), media_type="multipart/x-mixed-replace; boundary=frame",
+    headers={
+        "Cache-Control": "no-cache, no-store, must-revalidate",
+        "Pragma": "no-cache",
+        "Expires": "0",
+        "Connection": "close"
+    })
 
 @app.get("/api/results_today")
 async def get_results_today():
@@ -345,9 +406,10 @@ async def set_truck(request: TruckRequest):
 async def capture_reject():
     cam = get_camera()
     with lock:
-        ret, frame = cam.read()
-    if not ret:
-        return JSONResponse(content={"message": "Failed to capture frame"}, status_code=500)
+        frame = cam.grab_frame()
+    if frame is None:
+            return JSONResponse(content={"error": "Failed to capture frame"}, status_code=500)
+    
     annotated_frame = draw_roi(frame.copy())
 
     height, width, _ = frame.shape
@@ -411,7 +473,7 @@ async def websocket_endpoint(websocket: WebSocket):
         clients.remove(websocket)
 
 if __name__ == "__main__":
-    if "--api" in os.sys.argv:
+    if "--api" in sys.argv:
         print(f"🚀 Running API mode on http://0.0.0.0:{RUNNING_PORT}")
         start_scheduler()
         uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT)
@@ -419,12 +481,14 @@ if __name__ == "__main__":
         start_scheduler()
         cam = get_camera()
         while True:
-            ret, frame = cam.read()
-            if not ret:
-                break
-            cv2.imshow("Camera", draw_roi(frame))
+            frame = cam.grab_frame()
+            if frame is None:
+                continue
+            results = detect_model.track(frame, persist=True, conf=CONF_THRESHOLD,verbose=False)[0]
+            annotated_frame = draw_boxes(frame.copy(), results)
+            cv2.imshow("Camera", draw_roi(annotated_frame))
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
-        cam.release()
+        cam.disconnect()
         cv2.destroyAllWindows()
