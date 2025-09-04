@@ -54,8 +54,11 @@ class HikrobotCamera:
 
     def grab_frame(self):
         frame_info = MV_FRAME_OUT_INFO_EX()
-        data_buf = (c_ubyte * (4096 * 3072))()  # Ukuran lebih besar untuk fleksibilitas
-        ret = self.cam.MV_CC_GetOneFrameTimeout(data_buf, len(data_buf), frame_info, 2000)  # Tingkatkan timeout
+        buffer_size = 4096 * 3072 * 3
+        data_buf = (c_ubyte * buffer_size)()  # Ukuran lebih besar untuk fleksibilitas
+        # data_buf = (c_ubyte * (4096 * 3072))()
+        ret = self.cam.MV_CC_GetOneFrameTimeout(data_buf, buffer_size, frame_info, 5000)  # Tingkatkan timeout
+        print(f'ret {ret}')
 
         if ret == 0:
             # print(f"Frame Info - Pixel Type: {frame_info.enPixelType}, Width: {frame_info.nWidth}, "
@@ -73,6 +76,8 @@ class HikrobotCamera:
                 img = cv2.cvtColor(img, cv2.COLOR_BAYER_RGGB2BGR_EA)
             elif frame_info.enPixelType == 17301513 or frame_info.enPixelType == PixelType_Gvsp_RGB8_Packed:  # RGB8_Packed
                 # print('PixelType_RGB8_Packed')
+                expected_size = frame_info.nHeight * frame_info.nWidth * 3
+                print(f'expected_size {expected_size}')
                 img = img_bytes.reshape((frame_info.nHeight, frame_info.nWidth, 3))
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
             else:
@@ -81,7 +86,7 @@ class HikrobotCamera:
 
             return img
         else:
-            # print(f"Failed to grab frame, return code: {ret}")
+            print(f"Failed to grab frame, return code: {ret}")
             return None
 
     def disconnect(self):
