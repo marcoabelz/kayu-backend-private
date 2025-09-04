@@ -54,11 +54,17 @@ class HikrobotCamera:
 
     def grab_frame(self):
         frame_info = MV_FRAME_OUT_INFO_EX()
+
+        # FOR RGB 8 COLOR PIXEL FORMAT
         buffer_size = 4096 * 3072 * 3
         data_buf = (c_ubyte * buffer_size)()  # Ukuran lebih besar untuk fleksibilitas
-        # data_buf = (c_ubyte * (4096 * 3072))()
         ret = self.cam.MV_CC_GetOneFrameTimeout(data_buf, buffer_size, frame_info, 5000)  # Tingkatkan timeout
-        print(f'ret {ret}')
+        # END OF FOR RGB 8 COLOR PIXEL FORMAT
+
+        # FOR BGR 8 COLOR PIXEL FORMAT
+        # data_buf = (c_ubyte * (4096 * 3072))() 
+        # ret = self.cam.MV_CC_GetOneFrameTimeout(data_buf, len(data_buf), frame_info, 2000) 
+        # END OF FOR BGR 8 COLOR PIXEL FORMAT
 
         if ret == 0:
             # print(f"Frame Info - Pixel Type: {frame_info.enPixelType}, Width: {frame_info.nWidth}, "
