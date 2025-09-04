@@ -49,13 +49,23 @@ To run the `predict.py` script, follow these steps:
    - For API mode, access the video feed at `http://0.0.0.0:8000/api/video_feed` and results at `http://0.0.0.0:8000/api/results_today`.
 
 ##
+
 To run the `predict_image_detect.py` script, follow these steps:
+
 1. **Place the image in the image folder**
-2. **Run the following command**
+2. **Open predict_image_detect.py**
+
+   - `IMAGE_FOLDER` directory for image source
+   - `OUTPUT_FOLDER` folder for output
+
+3. **Run the following command**
+
 ```
 python predict_image_detect.py
 ```
-3. **The results will be saved in the `test_results` folder**
+
+4. **The results will be saved in the `OUTPUT_FOLDER`**
+
 ##
 
 ## Capture Mode & Auto-Send to Pipeline
