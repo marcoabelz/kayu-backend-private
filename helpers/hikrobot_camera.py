@@ -13,6 +13,8 @@ from MvImport.MvCameraControl_class import MV_ACCESS_Exclusive  # type: ignore
 from MvImport.MvCameraControl_class import \
     PixelType_Gvsp_BayerRG8  # type: ignore
 from MvImport.MvCameraControl_class import PixelType_Gvsp_Mono8  # type: ignore
+from MvImport.MvCameraControl_class import \
+    PixelType_Gvsp_RGB8_Packed  # type: ignore
 from MvImport.MvCameraControl_class import MvCamera
 
 
@@ -69,12 +71,12 @@ class HikrobotCamera:
                 # print('PixelType_Gvsp_BayerRG8')
                 img = img_bytes.reshape((frame_info.nHeight, frame_info.nWidth))
                 img = cv2.cvtColor(img, cv2.COLOR_BAYER_RGGB2BGR_EA)
-            elif frame_info.enPixelType == 17301513:  # RGB8_Packed
+            elif frame_info.enPixelType == 17301513 or frame_info.enPixelType == PixelType_Gvsp_RGB8_Packed:  # RGB8_Packed
                 # print('PixelType_RGB8_Packed')
                 img = img_bytes.reshape((frame_info.nHeight, frame_info.nWidth, 3))
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
             else:
-                # print(f"⚠️ Unsupported pixel format: {frame_info.enPixelType}")
+                print(f"⚠️ Unsupported pixel format: {frame_info.enPixelType}")
                 return None
 
             return img
