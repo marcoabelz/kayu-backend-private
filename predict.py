@@ -207,6 +207,10 @@ def detect_and_classify():
 
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
+            # --- Kalau sudah pernah diproses final + lewat kiri, skip total ---
+            if track_id in track_history and track_history[track_id].get("processed", False):
+                continue
+
             # Skip jika belum melewati garis kiri
             if x1 > (line_left + 260):  
                 print("SKIP (belum full masuk garis kiri)")
@@ -236,6 +240,7 @@ def detect_and_classify():
                 final_label = track_history[track_id]["label"]
                 final_score = track_history[track_id]["score"]
                 track_history[track_id]["final"] = final_label
+                track_history[track_id]["processed"] = True # 🔑 kunci, supaya gak diproses lagi
 
                 status = "FAIL" if "rej" in final_label.lower() else "PASS"
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
@@ -291,7 +296,7 @@ def detect_and_classify():
             except:
                 pass
         result_queue.put(buffer.tobytes())
-
+        
 def generate_frames():
     """Fixed generator untuk streaming"""
     while True:
@@ -443,6 +448,7 @@ async def capture_reject():
             main_loop
         )
     return JSONResponse(content={"message": "Reject frame captured"})
+
 
 @app.websocket("/ws/results")
 async def websocket_endpoint(websocket: WebSocket):
