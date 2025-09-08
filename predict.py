@@ -56,25 +56,32 @@ VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
 
 ENABLE_WEBHOOK = os.getenv("ENABLE_WEBHOOK", "true").lower() == "true"
 
-DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
-CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
+# DETECTION_MODEL_PATH = f"models/release_model/ripe_{MODEL_SIZE}_{MODEL_VERSION}.pt"
+# CLASSIFY_MODEL_PATH = f"models/release_model/ripe_{CLS_MODEL_SIZE}_{CLS_MODEL_VERSION}.pt"
+MODEL_PATH=f"models/release_models/classify_and_detect.pt"
 
 current_truck_id=None
 main_loop = None
 
-if not os.path.exists(DETECTION_MODEL_PATH):
-    raise FileNotFoundError(f"Model deteksi tidak ditemukan: {DETECTION_MODEL_PATH}")
-if not os.path.exists(CLASSIFY_MODEL_PATH):
-    raise FileNotFoundError(f"Model klasifikasi tidak ditemukan: {CLASSIFY_MODEL_PATH}")
+# if not os.path.exists(DETECTION_MODEL_PATH):
+#     raise FileNotFoundError(f"Model deteksi tidak ditemukan: {DETECTION_MODEL_PATH}")
+# if not os.path.exists(CLASSIFY_MODEL_PATH):
+#     raise FileNotFoundError(f"Model klasifikasi tidak ditemukan: {CLASSIFY_MODEL_PATH}")
+if not os.path.exists(MODEL_PATH):
+    raise FileNotFoundError(f"Model gabungan tidak ditemukan: {MODEL_PATH}")
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using device: {device}")
 
-detect_model = YOLO(DETECTION_MODEL_PATH)
-classify_model = YOLO(CLASSIFY_MODEL_PATH)
+model = YOLO(MODEL_PATH)
 if device == 'cuda':
-    detect_model.to(device).half()
-    classify_model.to(device).half()
+    model.to(device).half()
+
+# detect_model = YOLO(DETECTION_MODEL_PATH)
+# classify_model = YOLO(CLASSIFY_MODEL_PATH)
+# if device == 'cuda':
+#     detect_model.to(device).half()
+#     classify_model.to(device).half()
 
 # ===================== QUEUES & STATE =====================
 camera = None
@@ -110,28 +117,32 @@ def draw_roi(frame):
     # cv2.rectangle(frame, (x1, y1), (x2, y2), (255, 0, 0), 2)
     return frame
 
-def classify_crop(crop):
-    if crop.size == 0 or crop.ndim != 3 or crop.shape[2] not in [1, 3]:
-        return None, 0.0 
-    try:
-        cls_result = classify_model.predict(crop, verbose=False)[0]
-        if cls_result.probs is None:
-            print("Warning: No probability data from prediction")
-            return None, 0.0
-        cls_name = cls_result.names[int(cls_result.probs.top1)]
-        score = float(cls_result.probs.top1conf)  
-        return cls_name, score
-    except Exception as e:
-        print(f"Error in classification: {e}")
-        return None, 0.0
+# def classify_crop(crop):
+#     if crop.size == 0 or crop.ndim != 3 or crop.shape[2] not in [1, 3]:
+#         return None, 0.0 
+#     try:
+#         cls_result = classify_model.predict(crop, verbose=False)[0]
+#         if cls_result.probs is None:
+#             print("Warning: No probability data from prediction")
+#             return None, 0.0
+#         cls_name = cls_result.names[int(cls_result.probs.top1)]
+#         score = float(cls_result.probs.top1conf)  
+#         return cls_name, score
+#     except Exception as e:
+#         print(f"Error in classification: {e}")
+#         return None, 0.0
 
 def draw_boxes(frame, results):
     for box in results.boxes:
         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-        label, score = "?", 0.0
+        cls_id = int(box.cls[0])
+        label = results.names[cls_id]
+        score = float(box.conf[0])
+
         track_id = int(box.id[0]) if box.id is not None else None
         if track_id in classified_labels:
             label, score = classified_labels[track_id]
+
         color = (0, 0, 255) if "rej" in label.lower() else (0, 255, 0)
         text = f"{label} ({score:.2f})"
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
@@ -194,121 +205,191 @@ def detect_objects():
             time.sleep(0.001)
             continue
         frame = frame_queue.get()
-        results = detect_model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
+        results = model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
         if not detect_queue.full():
             detect_queue.put((frame, results))
 
-def classify_new_objects():
+def detect_and_classify():
+    """Langsung deteksi + klasifikasi dengan model baru"""
     while True:
-        try:
-            if detect_queue.empty():
-                time.sleep(0.001)
-                continue
-            
-            frame, det_results = detect_queue.get()
+        if frame_queue.empty():
+            time.sleep(0.001)
+            continue
 
-            for box in det_results.boxes:
-                track_id = int(box.id[0]) if box.id is not None else None
-                if track_id is None:
-                    continue
+        frame = frame_queue.get()
+        results = model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
 
-                if track_id not in classified_labels:
-                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-                    crop = frame[y1:y2, x1:x2]
-                    cls_name, score = classify_crop(crop)
-                    if cls_name:
-                        classified_labels[track_id] = (cls_name, score)
-                        track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
-                else:
-                    cls_name, score = classified_labels[track_id]
-                    if track_history[track_id]["label"] == cls_name:
-                        track_history[track_id]["votes"] += 1
-                    else:
-                        track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+        for box in results.boxes:
+            cls_id = int(box.cls[0])
+            label = results.names[cls_id]
+            score = float(box.conf[0])
+            status = "FAIL" if "rej" in label.lower() else "PASS"
 
-                if track_history[track_id]["votes"] >= VOTE_THRESHOLD and track_history[track_id]["final"] is None:
-                    final_label = track_history[track_id]["label"]
-                    track_history[track_id]["final"] = final_label
-                    status = "FAIL" if "rej" in final_label.lower() else "PASS"
-                    x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
-                    annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+            annotated_frame = draw_roi(draw_boxes(frame.copy(), results))
 
-                    date_folder, timestamp = save_result(
-                        annotated_frame, 
-                        final_label, 
-                        score, 
-                        status, 
-                        manual_capture=False, 
-                        truck_id=current_truck_id, 
-                        bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
-                    )
+            date_folder, timestamp = save_result(
+                annotated_frame,
+                label,
+                score,
+                status,
+                manual_capture=False,
+                truck_id=current_truck_id,
+                bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
+            )
 
-                    event_queue.put({
-                        "id": timestamp,
-                        "status": status,
-                        "title": f"{status} Detected",
-                        "description": f"Prediction={final_label} (conf={score:.2f}, truck_id={current_truck_id})",
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                        "capture_type": "auto",
-                        "truck_id": current_truck_id
-                    })
+            event_queue.put({
+                "id": timestamp,
+                "status": status,
+                "title": f"{status} Detected",
+                "description": f"Prediction={label} (conf={score:.2f}, truck_id={current_truck_id})",
+                "timestamp": datetime.datetime.now().isoformat(),
+                "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                "capture_type": "auto",
+                "truck_id": current_truck_id
+            })
 
-                    # Payload for webhook
-                    webhook_payload = {
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                        "prediction": final_label,
-                        "confidence": round(score, 2),
-                        "status": status,
-                        "capture_type": "auto",
-                        "truck_id": current_truck_id,
-                        "bounding_box": {
-                            "x_min": x1,
-                            "y_min": y1,
-                            "x_max": x2,
-                            "y_max": y2
-                        }
-                    }
+            # Webhook payload
+            webhook_payload = {
+                "timestamp": datetime.datetime.now().isoformat(),
+                "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                "prediction": label,
+                "confidence": round(score, 2),
+                "status": status,
+                "capture_type": "auto",
+                "truck_id": current_truck_id,
+                "bounding_box": {"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
+            }
 
-                    # Send webhook notification
-                    if ENABLE_WEBHOOK and main_loop:
-                        print("Sending webhook...")
-                        asyncio.run_coroutine_threadsafe(
-                            send_webhook(webhook_payload),
-                            main_loop
-                        )
+            if ENABLE_WEBHOOK and main_loop:
+                asyncio.run_coroutine_threadsafe(
+                    send_webhook(webhook_payload),
+                    main_loop
+                )
 
-            # ✅ Selalu generate annotated frame untuk streaming
-            annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
-            
-            # ✅ Resize frame kalo terlalu besar (untuk performance)
-            height, width = annotated_frame.shape[:2]
-            if width > 800:  # Resize kalo lebih dari 800px
-                scale = 800 / width
-                new_width = int(width * scale)
-                new_height = int(height * scale)
-                annotated_frame = cv2.resize(annotated_frame, (new_width, new_height))
-            
-            # ✅ Encode dengan quality lebih rendah untuk streaming
-            encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 60]  # Lower quality untuk streaming
-            _, buffer = cv2.imencode(".jpg", annotated_frame, encode_param)
-            
-            # ✅ Put ke result queue dengan timeout
+        # ✅ Streaming frame
+        annotated_frame = draw_roi(draw_boxes(frame.copy(), results))
+        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+
+        if result_queue.full():
             try:
-                if result_queue.full():
-                    try:
-                        result_queue.get_nowait()  # Remove oldest frame
-                    except:
-                        pass
-                result_queue.put(buffer.tobytes())
+                result_queue.get_nowait()
             except:
-                pass  # Skip jika queue full
+                pass
+        result_queue.put(buffer.tobytes())
+
+# def classify_new_objects():
+#     while True:
+#         try:
+#             if detect_queue.empty():
+#                 time.sleep(0.001)
+#                 continue
+            
+#             frame, det_results = detect_queue.get()
+
+#             for box in det_results.boxes:
+#                 track_id = int(box.id[0]) if box.id is not None else None
+#                 if track_id is None:
+#                     continue
+
+#                 if track_id not in classified_labels:
+#                     x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+#                     crop = frame[y1:y2, x1:x2]
+#                     cls_name, score = classify_crop(crop)
+#                     if cls_name:
+#                         classified_labels[track_id] = (cls_name, score)
+#                         track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+#                 else:
+#                     cls_name, score = classified_labels[track_id]
+#                     if track_history[track_id]["label"] == cls_name:
+#                         track_history[track_id]["votes"] += 1
+#                     else:
+#                         track_history[track_id] = {"label": cls_name, "votes": 1, "final": None}
+
+#                 if track_history[track_id]["votes"] >= VOTE_THRESHOLD and track_history[track_id]["final"] is None:
+#                     final_label = track_history[track_id]["label"]
+#                     track_history[track_id]["final"] = final_label
+#                     status = "FAIL" if "rej" in final_label.lower() else "PASS"
+#                     x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+
+#                     annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+
+#                     date_folder, timestamp = save_result(
+#                         annotated_frame, 
+#                         final_label, 
+#                         score, 
+#                         status, 
+#                         manual_capture=False, 
+#                         truck_id=current_truck_id, 
+#                         bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2}
+#                     )
+
+#                     event_queue.put({
+#                         "id": timestamp,
+#                         "status": status,
+#                         "title": f"{status} Detected",
+#                         "description": f"Prediction={final_label} (conf={score:.2f}, truck_id={current_truck_id})",
+#                         "timestamp": datetime.datetime.now().isoformat(),
+#                         "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+#                         "capture_type": "auto",
+#                         "truck_id": current_truck_id
+#                     })
+
+#                     # Payload for webhook
+#                     webhook_payload = {
+#                         "timestamp": datetime.datetime.now().isoformat(),
+#                         "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+#                         "prediction": final_label,
+#                         "confidence": round(score, 2),
+#                         "status": status,
+#                         "capture_type": "auto",
+#                         "truck_id": current_truck_id,
+#                         "bounding_box": {
+#                             "x_min": x1,
+#                             "y_min": y1,
+#                             "x_max": x2,
+#                             "y_max": y2
+#                         }
+#                     }
+
+#                     # Send webhook notification
+#                     if ENABLE_WEBHOOK and main_loop:
+#                         print("Sending webhook...")
+#                         asyncio.run_coroutine_threadsafe(
+#                             send_webhook(webhook_payload),
+#                             main_loop
+#                         )
+
+#             # ✅ Selalu generate annotated frame untuk streaming
+#             annotated_frame = draw_roi(draw_boxes(frame.copy(), det_results))
+            
+#             # ✅ Resize frame kalo terlalu besar (untuk performance)
+#             height, width = annotated_frame.shape[:2]
+#             if width > 800:  # Resize kalo lebih dari 800px
+#                 scale = 800 / width
+#                 new_width = int(width * scale)
+#                 new_height = int(height * scale)
+#                 annotated_frame = cv2.resize(annotated_frame, (new_width, new_height))
+            
+#             # ✅ Encode dengan quality lebih rendah untuk streaming
+#             encode_param = [int(cv2.IMWRITE_JPEG_QUALITY), 60]  # Lower quality untuk streaming
+#             _, buffer = cv2.imencode(".jpg", annotated_frame, encode_param)
+            
+#             # ✅ Put ke result queue dengan timeout
+#             try:
+#                 if result_queue.full():
+#                     try:
+#                         result_queue.get_nowait()  # Remove oldest frame
+#                     except:
+#                         pass
+#                 result_queue.put(buffer.tobytes())
+#             except:
+#                 pass  # Skip jika queue full
                 
-        except Exception as e:
-            print(f"❌ Error in classify_new_objects: {e}")
-            time.sleep(0.1)
+#         except Exception as e:
+#             print(f"❌ Error in classify_new_objects: {e}")
+#             time.sleep(0.1)
 
 def generate_frames():
     """Fixed generator untuk streaming"""
@@ -358,8 +439,8 @@ async def startup_event():
     main_loop = asyncio.get_running_loop()
     asyncio.create_task(notify_clients())
     threading.Thread(target=capture_frames, daemon=True).start()
-    threading.Thread(target=detect_objects, daemon=True).start()
-    threading.Thread(target=classify_new_objects, daemon=True).start()
+    threading.Thread(target=detect_and_classify, daemon=True).start()
+
 
 @app.on_event('shutdown')
 async def shutdown_event():
@@ -484,7 +565,7 @@ if __name__ == "__main__":
             frame = cam.grab_frame()
             if frame is None:
                 continue
-            results = detect_model.track(frame, persist=True, conf=CONF_THRESHOLD,verbose=False)[0]
+            results = model.track(frame, persist=True, conf=CONF_THRESHOLD,verbose=False)[0]
             annotated_frame = draw_boxes(frame.copy(), results)
             cv2.imshow("Camera", draw_roi(annotated_frame))
             key = cv2.waitKey(1) & 0xFF
