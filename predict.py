@@ -251,7 +251,7 @@ def detect_and_classify():
                     annotated_frame,
                     final_label,
                     final_score,
-                    status,``
+                    status,
                     manual_capture=False,
                     truck_id=current_truck_id,
                     bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
@@ -296,7 +296,7 @@ def detect_and_classify():
             except:
                 pass
         result_queue.put(buffer.tobytes())
-        
+
 def generate_frames():
     """Fixed generator untuk streaming"""
     while True:
@@ -448,7 +448,6 @@ async def capture_reject():
             main_loop
         )
     return JSONResponse(content={"message": "Reject frame captured"})
-
 
 @app.websocket("/ws/results")
 async def websocket_endpoint(websocket: WebSocket):
