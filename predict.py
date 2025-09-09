@@ -251,7 +251,7 @@ def detect_and_classify():
                     annotated_frame,
                     final_label,
                     final_score,
-                    status,
+                    status,``
                     manual_capture=False,
                     truck_id=current_truck_id,
                     bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
