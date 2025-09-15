@@ -56,20 +56,26 @@ VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
 
 ENABLE_WEBHOOK = os.getenv("ENABLE_WEBHOOK", "true").lower() == "true"
 
-MODEL_PATH=f"models/release_model/classify_and_detect.pt"
+RIPENESS_MODEL_PATH=f"models/release_model/classify_and_detect.pt"
+TRUNK_MODEL_PATH=f"models/release_model/tangkai_sawit.pt"
 
 current_truck_id=None
 main_loop = None
 
-if not os.path.exists(MODEL_PATH):
-    raise FileNotFoundError(f"Model gabungan tidak ditemukan: {MODEL_PATH}")
+if not os.path.exists(RIPENESS_MODEL_PATH):
+    raise FileNotFoundError(f"Model gabungan tidak ditemukan: {RIPENESS_MODEL_PATH}")
+if not os.path.exists(TRUNK_MODEL_PATH):
+    raise FileNotFoundError(f"Model tangkai tidak ditemukan: {TRUNK_MODEL_PATH}")
 
 device = 'cuda' if torch.cuda.is_available() else 'cpu'
 print(f"Using device: {device}")
 
-model = YOLO(MODEL_PATH)
+model = YOLO(RIPENESS_MODEL_PATH)
+trunk_model = YOLO(TRUNK_MODEL_PATH)
+
 if device == 'cuda':
     model.to(device).half()
+    trunk_model.to(device).half()
 
 # ===================== QUEUES & STATE =====================
 camera = None
@@ -95,11 +101,14 @@ def get_camera():
 def draw_roi(frame):
     return frame
 
-def draw_boxes(frame, results):
+def draw_roi_for_trunk(frame):
+    return frame
+
+def draw_boxes(frame, results, label_override=None):
     for box in results.boxes:
         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
         cls_id = int(box.cls[0])
-        label = results.names[cls_id]
+        label = label_override or results.names[cls_id]
         score = float(box.conf[0])
 
         track_id = int(box.id[0]) if box.id is not None else None
@@ -111,20 +120,52 @@ def draw_boxes(frame, results):
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
         cv2.rectangle(frame, (x1, y1 - th - 5), (x1 + tw, y1), color, -1)
+        cv2.putText(
+            frame,
+            text,
+            (x1, y1 - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            FONT_SCALE,
+            (255, 255, 255),
+            FONT_THICKNESS,
+        )
+    return frame
+
+def draw_boxes_for_trunk(frame, results):
+    for box in results.boxes:
+        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+        cls_id = int(box.cls[0])
+        label = results.names[cls_id]
+        score = float(box.conf[0])
+
+        track_id = int(box.id[0]) if box.id is not None else None
+        if track_id in classified_labels:
+            label, score = classified_labels[track_id]
+
+        color = (0, 255, 0) if "Acc" in label.lower() else (255, 0, 0)
+        if label == "Acc":
+            label = "Tangkai panjang"
+            # color = (0, 0, 255)
+        
+        text = f"{label} ({score:.2f})"
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
+        cv2.rectangle(frame, (x1, y1 - th - 5), (x1 + tw, y1), color, -1)
         cv2.putText(frame, text, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, (255, 255, 255), FONT_THICKNESS)
     return frame
 
 # MAIN FUNCTION FOR SCANNING RIPE
-def save_result(annotated_frame, prediction, confidence, status, manual_capture=False,truck_id=None, bounding_box=None):
-
+def save_result(annotated_frame, prediction, confidence, status, manual_capture=False,truck_id=None, bounding_box=None, trunk_box=None):
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
     results_dir = os.path.join("captures", "results", date_folder)
     os.makedirs(results_dir, exist_ok=True)
+
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
     suffix = "manual" if manual_capture else "auto"
 
     img_path = os.path.join(results_dir, f"{timestamp}_{suffix}.jpg")
     meta_path = os.path.join(results_dir, f"{timestamp}_{suffix}.json")
+    
     cv2.imwrite(img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
     meta = {
         "timestamp": datetime.datetime.now().isoformat(),
@@ -134,7 +175,8 @@ def save_result(annotated_frame, prediction, confidence, status, manual_capture=
         "status": status,
         "capture_type": suffix,
         "truck_id": truck_id,
-        "bounding_box": bounding_box
+        "bounding_box": bounding_box,
+        "trunk_box": trunk_box
     }
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
@@ -162,16 +204,6 @@ def capture_frames():
             frame_queue.put(frame)
         time.sleep(0.001)
 
-def detect_objects():
-    while True:
-        if frame_queue.empty():
-            time.sleep(0.001)
-            continue
-        frame = frame_queue.get()
-        results = model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
-        if not detect_queue.full():
-            detect_queue.put((frame, results))
-
 def detect_and_classify():
     """Deteksi + tracking + voting"""
     while True:
@@ -180,7 +212,33 @@ def detect_and_classify():
             continue
 
         frame = frame_queue.get()
+
         results = model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
+        trunk_results = trunk_model.track(frame, persist=True, verbose=False )[0]
+
+        trunk_boxes = {}
+        tscore = 0
+        for tbox in trunk_results.boxes:
+            tx1, ty1, tx2, ty2 = map(int, tbox.xyxy[0].tolist())
+            tlabel = trunk_results.names[int(tbox.cls[0])]
+            tscore = float(tbox.conf[0])
+            trunk_boxes = {
+                "label": tlabel,
+                "score": round(tscore, 2),
+                "x_min": tx1,
+                "y_min": ty1,
+                "x_max": tx2,
+                "y_max": ty2
+            }
+
+        # --- Gabung annotation ---
+        annotated_frame = frame.copy()
+        annotated_frame = draw_boxes(annotated_frame, results)              # gambar kematangan
+        annotated_frame = draw_boxes_for_trunk(annotated_frame, trunk_results)  # gambar batang
+
+        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+
+
 
         # Gambar garis referensi
         height, width, _ = frame.shape
@@ -233,10 +291,12 @@ def detect_and_classify():
                 classified_labels[track_id] = (label, score)
 
             # --- Jika sudah tembus ambang vote, simpan hasil final ---
+            print(f'TSCORE {tscore}')
             if (
                 track_history[track_id]["votes"] >= VOTE_THRESHOLD
                 and track_history[track_id]["final"] is None
             ):
+                print(f'NAMBAH')
                 final_label = track_history[track_id]["label"]
                 final_score = track_history[track_id]["score"]
                 track_history[track_id]["final"] = final_label
@@ -245,7 +305,12 @@ def detect_and_classify():
                 status = "FAIL" if "rej" in final_label.lower() else "PASS"
                 x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
-                annotated_frame = draw_roi(draw_boxes(frame.copy(), results))
+                # 🔑 gabung semua annotation sebelum save
+                annotated_frame = frame.copy()
+                annotated_frame = draw_boxes(annotated_frame, results)
+                annotated_frame = draw_boxes_for_trunk(annotated_frame, trunk_results)
+                annotated_frame = draw_roi(annotated_frame)
+                annotated_frame = draw_roi_for_trunk(annotated_frame)
 
                 date_folder, timestamp = save_result(
                     annotated_frame,
@@ -255,6 +320,7 @@ def detect_and_classify():
                     manual_capture=False,
                     truck_id=current_truck_id,
                     bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
+                    trunk_box=trunk_boxes
                 )
 
                 # --- Event untuk frontend ---
@@ -279,6 +345,7 @@ def detect_and_classify():
                     "capture_type": "auto",
                     "truck_id": current_truck_id,
                     "bounding_box": {"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
+                    "trunk_box": trunk_boxes
                 }
                 if ENABLE_WEBHOOK and main_loop:
                     asyncio.run_coroutine_threadsafe(
@@ -287,8 +354,13 @@ def detect_and_classify():
                     )
 
         # --- Streaming frame ---
-        annotated_frame = draw_roi(draw_boxes(frame.copy(), results))
-        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+        stream_frame = frame.copy()
+        stream_frame = draw_boxes(stream_frame, results)                 # kematangan
+        stream_frame = draw_boxes_for_trunk(stream_frame, trunk_results) # batang
+        stream_frame = draw_roi(stream_frame)                            # ROI kematangan
+        stream_frame = draw_roi_for_trunk(stream_frame)                  # ROI batang
+
+        _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
 
         if result_queue.full():
             try:
@@ -381,6 +453,9 @@ async def get_results_today():
             "timestamp": meta["timestamp"],
             "image_url": f"captures/results/{date_folder}/{os.path.basename(meta['image_path'])}",
             "capture_type": meta.get("capture_type", "auto"),
+            "truck_id": meta.get('truck_id'),
+            "bounding_box": meta.get('bounding_box'),
+            "trunk_box": meta.get('trunk_box')
         })
     return events
 
@@ -474,6 +549,11 @@ if __name__ == "__main__":
             results = model.track(frame, persist=True, conf=CONF_THRESHOLD,verbose=False)[0]
             annotated_frame = draw_boxes(frame.copy(), results)
             cv2.imshow("Camera", draw_roi(annotated_frame))
+            
+            trunk_results = trunk_model.track(frame, persist=True,verbose=False)[0]
+            trunk_annotated_frame = draw_boxes_for_trunk(frame.copy(), trunk_results)
+            cv2.imshow("Camera", draw_roi_for_trunk(annotated_frame))
+            
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
                 break
