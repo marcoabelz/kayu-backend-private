@@ -62,17 +62,17 @@ class HikrobotCamera:
         img_bytes = np.frombuffer(data_buf, dtype=np.uint8, count=frame_info.nFrameLen)
 
         if frame_info.enPixelType == PixelType_Gvsp_Mono8:
-            print("[INFO] Decoding Mono8 → BGR")
+            # print("[INFO] Decoding Mono8 → BGR")
             img = img_bytes.reshape((frame_info.nHeight, frame_info.nWidth))
             img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
 
         elif frame_info.enPixelType == PixelType_Gvsp_BayerRG8:
-            print("[INFO] Decoding BayerRG8 → BGR (EA)")
+            # print("[INFO] Decoding BayerRG8 → BGR (EA)")
             img = img_bytes.reshape((frame_info.nHeight, frame_info.nWidth))
             img = cv2.cvtColor(img, cv2.COLOR_BAYER_RGGB2BGR_EA)
 
         elif frame_info.enPixelType == 17301513 or frame_info.enPixelType == PixelType_Gvsp_RGB8_Packed:
-            print("[INFO] Decoding RGB8_Packed → BGR")
+            # print("[INFO] Decoding RGB8_Packed → BGR")
             expected_size = frame_info.nHeight * frame_info.nWidth * 3
             if frame_info.nFrameLen != expected_size:
                 print(f"[WARN] Frame size mismatch: expected={expected_size}, got={frame_info.nFrameLen}")

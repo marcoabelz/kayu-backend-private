@@ -1,8 +1,10 @@
-from apscheduler.schedulers.background import BackgroundScheduler
-from helpers.uploader import upload_today_errors
 import atexit
-from dotenv import load_dotenv
 import os
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from dotenv import load_dotenv
+
+from helpers.uploader import upload_today_errors
 
 # Load environment variables from .env file
 load_dotenv()
@@ -17,3 +19,4 @@ def start_scheduler():
     scheduler.add_job(upload_today_errors, 'cron', hour=upload_hour, minute=upload_minute)
     scheduler.start()
     atexit.register(lambda: scheduler.shutdown())
+

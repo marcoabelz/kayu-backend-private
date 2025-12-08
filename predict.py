@@ -7,361 +7,342 @@ import os
 import sys
 import threading
 import time
-from queue import Queue
 
 import cv2
-import torch
+import numpy as np
 import uvicorn
-from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from ultralytics import YOLO
 
-from helpers.hikrobot_camera import HikrobotCamera
-from helpers.scheduler import start_scheduler
+from app_config import (BORDER_THICKNESS, CLASS_NAMES, CONF_THRESHOLD,
+                        DEFECT_COLORS, DEFECT_MINIMUM_SIZE, DEFECT_SEVERITY,
+                        ENABLE_WEBHOOK, FONT_SCALE, FONT_THICKNESS,
+                        FRONTEND_URL, HORIZONTAL_DEFECT, IMAGE_FOLDER,
+                        IMAGE_SOURCE_PATH, RUNNING_PORT, USE_IMAGE_SOURCE,
+                        VERTICAL_DEFECT, WEBHOOK_PREVIEW_MODE, camera, clients,
+                        current_truck_id, event_queue, frame_queue, lock,
+                        main_loop, model, result_queue)
 from helpers.webhook import send_webhook
+from services.hikrobot_camera import HikrobotCamera
+from services.save_detection_result import handle_detection_result
 
 
 class TruckRequest(BaseModel):
     truck_id: str
 
+
 # ===================== INIT =====================
 logging.getLogger("ultralytics").setLevel(logging.WARNING)
-load_dotenv()
 
 for folder in ["captures", os.path.join("captures", "results"), os.path.join("captures", "errors")]:
     os.makedirs(folder, exist_ok=True)
 
-CAMERA_WIDTH = int(os.getenv("CAMERA_WIDTH", "320"))
-CAMERA_HEIGHT = int(os.getenv("CAMERA_HEIGHT", "240"))
-CAMERA_FPS = int(os.getenv("CAMERA_FPS", "30"))
-FRONTEND_URL = os.getenv("FRONTEND_URL", "*")
-RUNNING_PORT = int(os.getenv("RUNNING_PORT", "8000"))
 
-BORDER_THICKNESS = int(os.getenv("BORDER_THICKNESS", "2"))
-FONT_SCALE = float(os.getenv("FONT_SCALE", "0.7"))
-FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "2"))
-
-ROI_SCALE = float(os.getenv("ROI_SCALE", "0.7"))
-
-MODEL_SIZE = os.getenv("MODEL_SIZE", "n")
-MODEL_VERSION = os.getenv("MODEL_VERSION", "det_v1")
-CLS_MODEL_SIZE = os.getenv("CLS_MODEL_SIZE", "m")
-CLS_MODEL_VERSION = os.getenv("CLS_MODEL_VERSION", "cls_v1")
-CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.75"))
-VOTE_THRESHOLD = int(os.getenv("VOTE_THRESHOLD", "3"))
-
-ENABLE_WEBHOOK = os.getenv("ENABLE_WEBHOOK", "true").lower() == "true"
-
-RIPENESS_MODEL_PATH=f"models/release_model/classify_and_detect.pt"
-TRUNK_MODEL_PATH=f"models/release_model/tangkai_sawit.pt"
-
-current_truck_id=None
-main_loop = None
-
-if not os.path.exists(RIPENESS_MODEL_PATH):
-    raise FileNotFoundError(f"Model gabungan tidak ditemukan: {RIPENESS_MODEL_PATH}")
-if not os.path.exists(TRUNK_MODEL_PATH):
-    raise FileNotFoundError(f"Model tangkai tidak ditemukan: {TRUNK_MODEL_PATH}")
-
-device = 'cuda' if torch.cuda.is_available() else 'cpu'
-print(f"Using device: {device}")
-
-model = YOLO(RIPENESS_MODEL_PATH)
-trunk_model = YOLO(TRUNK_MODEL_PATH)
-
-if device == 'cuda':
-    model.to(device).half()
-    trunk_model.to(device).half()
-
-# ===================== QUEUES & STATE =====================
-camera = None
-lock = threading.Lock()
-clients = []
-frame_queue = Queue(maxsize=5)
-detect_queue = Queue(maxsize=5)
-result_queue = Queue(maxsize=5)
-event_queue = Queue(maxsize=10)
-
-track_history = {}          # track_id -> {"label": None, "votes": 0, "final": None}
-classified_labels = {}      # track_id -> (label, score)
-
-
-# ===================== FUNCTIONS =====================
 def get_camera():
+    """Initialize HikRobot camera"""
     global camera
     if camera is None:
         camera = HikrobotCamera()
         camera.connect()
     return camera
 
-def draw_roi(frame):
-    return frame
 
-def draw_roi_for_trunk(frame):
-    return frame
+def get_defect_color(label):
+    """Get color for defect type from config"""
+    return DEFECT_COLORS.get(label.lower(), (0, 255, 0))
 
-def draw_boxes(frame, results, label_override=None):
-    for box in results.boxes:
-        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-        cls_id = int(box.cls[0])
-        label = label_override or results.names[cls_id]
-        score = float(box.conf[0])
 
-        track_id = int(box.id[0]) if box.id is not None else None
-        if track_id in classified_labels:
-            label, score = classified_labels[track_id]
+def get_defect_severity(label):
+    """Get severity level for defect type from config"""
+    return DEFECT_SEVERITY.get(label.lower(), "UNKNOWN")
 
-        color = (0, 0, 255) if "rej" in label.lower() else (0, 255, 0)
-        text = f"{label} ({score:.2f})"
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
-        cv2.rectangle(frame, (x1, y1 - th - 5), (x1 + tw, y1), color, -1)
-        cv2.putText(
-            frame,
-            text,
-            (x1, y1 - 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            FONT_SCALE,
-            (255, 255, 255),
-            FONT_THICKNESS,
-        )
-    return frame
 
-def draw_boxes_for_trunk(frame, results):
-    for box in results.boxes:
-        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-        cls_id = int(box.cls[0])
-        label = results.names[cls_id]
-        score = float(box.conf[0])
-
-        track_id = int(box.id[0]) if box.id is not None else None
-        if track_id in classified_labels:
-            label, score = classified_labels[track_id]
-
-        color = (0, 255, 0) if "Acc" in label.lower() else (255, 0, 0)
-        if label == "Acc":
-            label = "Tangkai panjang"
-            # color = (0, 0, 255)
-        
-        text = f"{label} ({score:.2f})"
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
-        cv2.rectangle(frame, (x1, y1 - th - 5), (x1 + tw, y1), color, -1)
-        cv2.putText(frame, text, (x1, y1 - 5), cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, (255, 255, 255), FONT_THICKNESS)
-    return frame
-
-# MAIN FUNCTION FOR SCANNING RIPE
-def save_result(annotated_frame, prediction, confidence, status, manual_capture=False,truck_id=None, bounding_box=None, trunk_box=None):
-    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    results_dir = os.path.join("captures", "results", date_folder)
-    os.makedirs(results_dir, exist_ok=True)
-
-    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
-    suffix = "manual" if manual_capture else "auto"
-
-    img_path = os.path.join(results_dir, f"{timestamp}_{suffix}.jpg")
-    meta_path = os.path.join(results_dir, f"{timestamp}_{suffix}.json")
+def preview_webhook(payload):
+    """
+    Preview webhook payload in console and save to file
+    Useful for frontend integration testing
+    """
+    print("\n" + "="*80)
+    print("📡 WEBHOOK PAYLOAD PREVIEW")
+    print("="*80)
+    print(json.dumps(payload, indent=2, ensure_ascii=False))
+    print("="*80 + "\n")
     
-    cv2.imwrite(img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-    meta = {
-        "timestamp": datetime.datetime.now().isoformat(),
-        "image_path": img_path,
-        "prediction": prediction,
-        "confidence": round(confidence, 2),
-        "status": status,
-        "capture_type": suffix,
-        "truck_id": truck_id,
-        "bounding_box": bounding_box,
-        "trunk_box": trunk_box
-    }
-    with open(meta_path, "w") as f:
-        json.dump(meta, f, indent=2)
+    # Save to file for easy reference
+    preview_dir = "webhook_previews"
+    os.makedirs(preview_dir, exist_ok=True)
+    
+    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    preview_file = os.path.join(preview_dir, f"webhook_{timestamp}.json")
+    
+    with open(preview_file, "w") as f:
+        json.dump(payload, f, indent=2, ensure_ascii=False)
+    
+    print(f"💾 Webhook preview saved to: {preview_file}\n")
 
-    # --- jika FAIL, salin juga ke folder errors ---
-    if status == "FAIL":
-        errors_dir = os.path.join("captures", "errors", date_folder)
-        os.makedirs(errors_dir, exist_ok=True)
-        err_img_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
-        err_meta_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
-        cv2.imwrite(err_img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        with open(err_meta_path, "w") as ef:
-            json.dump(meta, ef, indent=2)
 
-    return date_folder, timestamp
+def expand_bbox_life_eye(box, img_h, img_w):
+    """Expand bounding box khusus untuk Life Eye (25% up, 60% down)"""
+    x1, y1, x2, y2 = map(int, box)
+    h = y2 - y1
 
-def capture_frames():
+    extra_up = int(0.25 * h)   # 25% ke atas
+    extra_down = int(0.60 * h)   # 60% ke bawah
+
+    y1_new = max(0, y1 - extra_up)
+    y2_new = min(img_h, y2 + extra_down)
+
+    return x1, y1_new, x2, y2_new
+
+
+def apply_black_cut(img, box, direction="horizontal"):
+    """Apply black cut untuk horizontal atau vertical defects"""
+    H, W = img.shape[:2]
+    x1, y1, x2, y2 = map(int, box)
+    overlay = img.copy()
+
+    if direction == "horizontal":
+        # FULL WIDTH kiri → kanan
+        cv2.rectangle(overlay, (0, y1), (W, y2), (0, 0, 0), -1)
+    elif direction == "vertical":
+        # FULL HEIGHT atas → bawah
+        cv2.rectangle(overlay, (x1, 0), (x2, H), (0, 0, 0), -1)
+
+    return overlay
+
+
+def draw_boxes_with_cuts(frame, results):
+    """
+    Draw bounding boxes AND apply black cuts based on defect type
+    Returns: (annotated_frame, cut_frame, defects_list)
+    """
+    H, W = frame.shape[:2]
+    annotated = frame.copy()
+    cut_frame = frame.copy()
+    defects_list = []
+    
+    if results.boxes is None or len(results.boxes) == 0:
+        return annotated, cut_frame, defects_list
+    
+    for box in results.boxes:
+        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
+        cls_id = int(box.cls[0])
+        
+        # IMPORTANT: Pastikan cls_id tidak out of range
+        if cls_id >= len(CLASS_NAMES):
+            print(f"⚠️ WARNING: Invalid class ID {cls_id}, skipping...")
+            continue
+            
+        label = CLASS_NAMES[cls_id]  # Pakai CLASS_NAMES dari config
+        score = float(box.conf[0])
+        
+        # Get color based on defect type (case-insensitive)
+        color = get_defect_color(label)
+        
+        # Calculate defect area
+        defect_width = x2 - x1
+        defect_height = y2 - y1
+        defect_area = defect_width * defect_height
+        
+        # Draw bounding box on annotated frame
+        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
+        
+        # Prepare text
+        text = f"{label} ({score:.2f})"
+        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
+        
+        # Draw text background
+        cv2.rectangle(annotated, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
+        
+        # Draw text
+        cv2.putText(
+            annotated, text, (x1, y1 - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            FONT_SCALE, (255, 255, 255),
+            FONT_THICKNESS
+        )
+        
+        # Apply black cuts based on defect type (case-insensitive matching)
+        label_lower = label.lower()
+        if label_lower == "life eye":
+            box_to_use = expand_bbox_life_eye((x1, y1, x2, y2), H, W)
+        else:
+            box_to_use = (x1, y1, x2, y2)
+        
+        # Check if label is in horizontal or vertical defect list
+        is_horizontal = any(label_lower == h.lower() for h in HORIZONTAL_DEFECT)
+        is_vertical = any(label_lower == v.lower() for v in VERTICAL_DEFECT)
+        
+        if is_horizontal:
+            cut_frame = apply_black_cut(cut_frame, box_to_use, "horizontal")
+        elif is_vertical:
+            cut_frame = apply_black_cut(cut_frame, box_to_use, "vertical")
+        
+        # Collect defect info
+        defects_list.append({
+            "class": label,
+            "confidence": score,
+            "severity": get_defect_severity(label),
+            "bbox": {"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
+            "area": defect_area,
+            "image_path": None  # Will be set after saving
+        })
+    
+    return annotated, cut_frame, defects_list
+
+
+# =====================================================
+# IMAGE SOURCE MODE (for testing with images)
+# =====================================================
+def capture_frames_from_image():
+    """Capture frames from image file (loops the same image)"""
+    print(f"📷 IMAGE SOURCE MODE: Loading from {IMAGE_SOURCE_PATH}")
+    
+    img = cv2.imread(IMAGE_SOURCE_PATH)
+    if img is None:
+        print(f"❌ Error: Cannot load image from {IMAGE_SOURCE_PATH}")
+        return
+    
+    print(f"✅ Image loaded: {img.shape}")
+    
+    while True:
+        # Put the same image to queue (simulating camera)
+        if not frame_queue.full():
+            frame_queue.put(img.copy())
+        time.sleep(0.033)  # ~30 FPS simulation
+
+
+# =====================================================
+# CAMERA SOURCE MODE (for production with HikRobot)
+# =====================================================
+def capture_frames_from_camera():
+    """Capture frames from HikRobot camera"""
+    print("📷 CAMERA SOURCE MODE: Connecting to HikRobot camera...")
     cam = get_camera()
+    print("✅ Camera connected")
+    
     while True:
         with lock:
             frame = cam.grab_frame()
-        if frame is None: 
+        if frame is None:
             continue
         if not frame_queue.full():
             frame_queue.put(frame)
         time.sleep(0.001)
 
-def detect_and_classify():
-    """Deteksi + tracking + voting"""
+
+def detect_defects():
+    """
+    Wood defect detection dengan black cuts
+    Works with both image and camera source
+    """
+    source_type = "IMAGE" if USE_IMAGE_SOURCE else "CAMERA"
+    print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {source_type})")
+    
+    frame_count = 0
+    last_save_time = time.time()
+    save_interval = 1.0  # Save deteksi tiap 1 detik
+    
     while True:
         if frame_queue.empty():
             time.sleep(0.001)
             continue
-
+        
         frame = frame_queue.get()
-
-        results = model.track(frame, persist=True, conf=CONF_THRESHOLD, verbose=False)[0]
-        trunk_results = trunk_model.track(frame, persist=True, verbose=False )[0]
-
-        trunk_boxes = {}
-        tscore = 0
-        for tbox in trunk_results.boxes:
-            tx1, ty1, tx2, ty2 = map(int, tbox.xyxy[0].tolist())
-            tlabel = trunk_results.names[int(tbox.cls[0])]
-            tscore = float(tbox.conf[0])
-            trunk_boxes = {
-                "label": tlabel,
-                "score": round(tscore, 2),
-                "x_min": tx1,
-                "y_min": ty1,
-                "x_max": tx2,
-                "y_max": ty2
-            }
-
-        # --- Gabung annotation ---
-        annotated_frame = frame.copy()
-        annotated_frame = draw_boxes(annotated_frame, results)              # gambar kematangan
-        annotated_frame = draw_boxes_for_trunk(annotated_frame, trunk_results)  # gambar batang
-
-        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-
-
-
-        # Gambar garis referensi
-        height, width, _ = frame.shape
-        center_x = width // 2
-        offset = 500  # atur jarak kiri-kanan
-        line_thickness = 7
-
-        # posisi garis
-        line_right = center_x + offset - 100
-        line_left = center_x - offset - 650
-
-        # bikin full panjang
-        y_top = 0
-        y_bottom = height
-        cv2.line(frame, (line_left, y_top), (line_left, y_bottom), (0, 255, 0), line_thickness)
-        cv2.line(frame, (line_right, y_top), (line_right, y_bottom), (0, 255, 0), line_thickness)
-
-        for box in results.boxes:
-            track_id = int(box.id[0]) if box.id is not None else None
-
-            # Skip jika track_id tidak ada
-            if track_id is None:
-                continue
-
-            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-
-            # --- Kalau sudah pernah diproses final + lewat kiri, skip total ---
-            if track_id in track_history and track_history[track_id].get("processed", False):
-                continue
-
-            # Skip jika belum melewati garis kiri
-            if x1 > (line_left + 260):  
-                print("SKIP (belum full masuk garis kiri)")
-                continue
-
-            cls_id = int(box.cls[0])
-            label = results.names[cls_id]
-            score = float(box.conf[0])
-
-            # --- Simpan history classification ---
-            if track_id not in track_history:
-                track_history[track_id] = {"label": label, "votes": 1, "final": None, "score": score}
-                classified_labels[track_id] = (label, score)
-            else:
-                if track_history[track_id]["label"] == label:
-                    track_history[track_id]["votes"] += 1
-                else:
-                    # kalau berubah label, reset vote
-                    track_history[track_id] = {"label": label, "votes": 1, "final": None, "score": score}
-                classified_labels[track_id] = (label, score)
-
-            # --- Jika sudah tembus ambang vote, simpan hasil final ---
-            print(f'TSCORE {tscore}')
-            if (
-                track_history[track_id]["votes"] >= VOTE_THRESHOLD
-                and track_history[track_id]["final"] is None
-            ):
-                print(f'NAMBAH')
-                final_label = track_history[track_id]["label"]
-                final_score = track_history[track_id]["score"]
-                track_history[track_id]["final"] = final_label
-                track_history[track_id]["processed"] = True # 🔑 kunci, supaya gak diproses lagi
-
-                status = "FAIL" if "rej" in final_label.lower() else "PASS"
-                x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-
-                # 🔑 gabung semua annotation sebelum save
-                annotated_frame = frame.copy()
-                annotated_frame = draw_boxes(annotated_frame, results)
-                annotated_frame = draw_boxes_for_trunk(annotated_frame, trunk_results)
-                annotated_frame = draw_roi(annotated_frame)
-                annotated_frame = draw_roi_for_trunk(annotated_frame)
-
-                date_folder, timestamp = save_result(
+        frame_count += 1
+        
+        # Run YOLO detection
+        results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+        
+        # Draw boxes & apply cuts
+        annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+        
+        # Check if we should save (ada defect + sudah lewat interval)
+        current_time = time.time()
+        should_save = (
+            len(defects_found) > 0 and
+            (current_time - last_save_time) >= save_interval
+        )
+        
+        if should_save:
+            # Filter small defects
+            valid_defects = [
+                d for d in defects_found 
+                if d['area'] >= DEFECT_MINIMUM_SIZE
+            ]
+            
+            if valid_defects:
+                # Ambil defect dengan confidence tertinggi sebagai primary
+                primary_defect = max(valid_defects, key=lambda x: x['confidence'])
+                
+                print(f"💾 SAVE: {len(valid_defects)} defect(s) found, primary={primary_defect['class']}")
+                
+                # Save detection result (annotated frame with boxes)
+                date_folder, timestamp = handle_detection_result(
                     annotated_frame,
-                    final_label,
-                    final_score,
-                    status,
-                    manual_capture=False,
-                    truck_id=current_truck_id,
-                    bounding_box={"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
-                    trunk_box=trunk_boxes
+                    primary_defect['class'],
+                    primary_defect['confidence'],
+                    primary_defect['severity'],
+                    primary_defect['bbox'],
+                    False, # is_manual
+                    True,  # save_image
+                    "wood_defect",
+                    "",  # timestamp (auto-generate)
+                    len(valid_defects),  # total_defects
+                    valid_defects  # all_defects (will update image_path inside)
                 )
-
-                # --- Event untuk frontend ---
-                event_queue.put({
-                    "id": timestamp,
-                    "status": status,
-                    "title": f"{status} Detected",
-                    "description": f"Prediction={final_label} (conf={final_score:.2f}, truck_id={current_truck_id})",
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_url": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                    "capture_type": "auto",
-                    "truck_id": current_truck_id,
-                })
-
-                # --- Webhook ---
-                webhook_payload = {
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
-                    "prediction": final_label,
-                    "confidence": round(final_score, 2),
-                    "status": status,
-                    "capture_type": "auto",
-                    "truck_id": current_truck_id,
-                    "bounding_box": {"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
-                    "trunk_box": trunk_boxes
-                }
-                if ENABLE_WEBHOOK and main_loop:
-                    asyncio.run_coroutine_threadsafe(
-                        send_webhook(webhook_payload),
-                        main_loop,
-                    )
-
-        # --- Streaming frame ---
-        stream_frame = frame.copy()
-        stream_frame = draw_boxes(stream_frame, results)                 # kematangan
-        stream_frame = draw_boxes_for_trunk(stream_frame, trunk_results) # batang
-        stream_frame = draw_roi(stream_frame)                            # ROI kematangan
-        stream_frame = draw_roi_for_trunk(stream_frame)                  # ROI batang
-
-        _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
-
+                
+                # Update image_path for each defect
+                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                for defect in valid_defects:
+                    defect['image_path'] = main_image_path
+                
+                # OPTIONAL: Save cut frame juga (dengan suffix _cut)
+                date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+                results_dir = os.path.join("captures", "results", date_folder)
+                cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
+                cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                
+                # Update image_path for each defect (for webhook)
+                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                for defect in valid_defects:
+                    defect['image_path'] = main_image_path
+                
+                # Send webhook jika enabled
+                if main_loop:
+                    webhook_payload = {
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                        "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
+                        "primary_defect": primary_defect['class'],
+                        "confidence": round(primary_defect['confidence'], 2),
+                        "severity": primary_defect['severity'],
+                        "total_defects": len(valid_defects),
+                        "all_defects": valid_defects,
+                        "status": "FAIL" if primary_defect['severity'] in ["HIGH", "MEDIUM"] else "WARNING",
+                        "capture_type": "auto",
+                        "truck_id": current_truck_id,
+                    }
+                    
+                    # Preview webhook if enabled
+                    if WEBHOOK_PREVIEW_MODE:
+                        preview_webhook(webhook_payload)
+                    
+                    # Send webhook if enabled
+                    if ENABLE_WEBHOOK:
+                        print("📡 Sending webhook...")
+                        asyncio.run_coroutine_threadsafe(
+                            send_webhook(webhook_payload),
+                            main_loop
+                        )
+                
+                last_save_time = current_time
+        
+        # Streaming (show annotated frame)
+        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         if result_queue.full():
             try:
                 result_queue.get_nowait()
@@ -369,8 +350,9 @@ def detect_and_classify():
                 pass
         result_queue.put(buffer.tobytes())
 
+
 def generate_frames():
-    """Fixed generator untuk streaming"""
+    """Generate frames for video streaming"""
     while True:
         try:
             if not result_queue.empty():
@@ -380,14 +362,15 @@ def generate_frames():
                        frame_bytes + 
                        b"\r\n")
             else:
-                # ✅ Yield empty frame kalo queue kosong
-                time.sleep(0.01)  # Reduced sleep time
+                time.sleep(0.01)
                 continue
         except Exception as e:
             print(f"❌ Error in generate_frames: {e}")
             break
 
+
 async def notify_clients():
+    """WebSocket notification for frontend"""
     while True:
         if not event_queue.empty():
             data = json.dumps(event_queue.get())
@@ -398,134 +381,239 @@ async def notify_clients():
                     clients.remove(client)
         await asyncio.sleep(0.05)
 
+
 # ===================== FASTAPI =====================
-app = FastAPI()
+app = FastAPI(title="Wood Defect Detection API")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[FRONTEND_URL],
+    allow_origins=["*"] if FRONTEND_URL == "*" else [FRONTEND_URL],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 app.mount("/captures", StaticFiles(directory="captures"), name="captures")
 
+
 @app.on_event("startup")
 async def startup_event():
     global main_loop
-    get_camera()
     main_loop = asyncio.get_running_loop()
     asyncio.create_task(notify_clients())
-    threading.Thread(target=capture_frames, daemon=True).start()
-    threading.Thread(target=detect_and_classify, daemon=True).start()
+    
+    # Start frame capture based on source type
+    if USE_IMAGE_SOURCE:
+        threading.Thread(target=capture_frames_from_image, daemon=True).start()
+    else:
+        threading.Thread(target=capture_frames_from_camera, daemon=True).start()
+    
+    threading.Thread(target=detect_defects, daemon=True).start()
+    
+    source_info = f"IMAGE ({IMAGE_SOURCE_PATH})" if USE_IMAGE_SOURCE else "CAMERA (HikRobot)"
+    print(f"✅ Wood Defect Detection API Started - Source: {source_info}")
 
 
 @app.on_event('shutdown')
 async def shutdown_event():
-    if camera: 
+    if camera and not USE_IMAGE_SOURCE:
         camera.disconnect()
+    print("👋 Server Shutdown")
+
+
+@app.get("/")
+async def root():
+    source_type = "IMAGE" if USE_IMAGE_SOURCE else "CAMERA"
+    return {
+        "message": "Wood Defect Detection API",
+        "source": source_type,
+        "model_classes": CLASS_NAMES,
+        "version": "2.0.0"
+    }
+
 
 @app.get("/api/video_feed")
 async def video_feed():
-    return StreamingResponse(generate_frames(), media_type="multipart/x-mixed-replace; boundary=frame",
-    headers={
-        "Cache-Control": "no-cache, no-store, must-revalidate",
-        "Pragma": "no-cache",
-        "Expires": "0",
-        "Connection": "close"
-    })
+    """Stream video with defect detection boxes"""
+    return StreamingResponse(
+        generate_frames(),
+        media_type="multipart/x-mixed-replace; boundary=frame",
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+            "Connection": "close"
+        }
+    )
+
 
 @app.get("/api/results_today")
 async def get_results_today():
+    """Get all wood defect detections for today"""
     date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
     folder_path = os.path.join("captures", "results", date_folder)
     if not os.path.exists(folder_path):
         return []
+    
     events = []
-    for idx, meta_file in enumerate(glob.glob(os.path.join(folder_path, "*.json")), 1):
-        with open(meta_file, "r") as f:
-            meta = json.load(f)
-        events.append({
-            "id": str(idx),
-            "status": meta.get("status", "PASS"),
-            "title": f"{meta['status']} Detected",
-            "description": f"Prediction={meta['prediction']} (conf={meta['confidence']})",
-            "timestamp": meta["timestamp"],
-            "image_url": f"captures/results/{date_folder}/{os.path.basename(meta['image_path'])}",
-            "capture_type": meta.get("capture_type", "auto"),
-            "truck_id": meta.get('truck_id'),
-            "bounding_box": meta.get('bounding_box'),
-            "trunk_box": meta.get('trunk_box')
-        })
+    for meta_file in sorted(glob.glob(os.path.join(folder_path, "*.json")), reverse=True):
+        try:
+            with open(meta_file, "r") as f:
+                meta = json.load(f)
+                
+                # Add display fields for frontend
+                if "primary_defect" in meta:
+                    meta["title"] = f"{meta['primary_defect']} Detected"
+                    meta["description"] = f"{meta['primary_defect']} ({meta.get('severity', 'UNKNOWN')}) - {meta.get('total_defects', 1)} defect(s)"
+                
+                events.append(meta)
+        except Exception as e:
+            print(f"Error reading {meta_file}: {e}")
+    
     return events
+
+
+@app.get("/api/stats_today")
+async def get_stats_today():
+    """Get defect statistics for today"""
+    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+    folder_path = os.path.join("captures", "results", date_folder)
+    
+    if not os.path.exists(folder_path):
+        return {
+            "total_inspections": 0,
+            "total_defects": 0,
+            "defect_counts": {},
+            "severity_counts": {}
+        }
+    
+    total_inspections = 0
+    total_defects = 0
+    defect_counts = {}
+    severity_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
+    
+    for json_file in glob.glob(os.path.join(folder_path, "*.json")):
+        try:
+            with open(json_file, "r") as f:
+                data = json.load(f)
+                total_inspections += 1
+                
+                # Count by defect type
+                if "primary_defect" in data:
+                    defect = data["primary_defect"]
+                    defect_counts[defect] = defect_counts.get(defect, 0) + 1
+                
+                # Count by severity
+                if "severity" in data:
+                    sev = data["severity"]
+                    if sev in severity_counts:
+                        severity_counts[sev] += 1
+                
+                # Total defects
+                total_defects += data.get("total_defects", 1)
+                
+        except Exception as e:
+            print(f"Error reading {json_file}: {e}")
+    
+    return {
+        "total_inspections": total_inspections,
+        "total_defects": total_defects,
+        "defect_counts": defect_counts,
+        "severity_counts": severity_counts,
+    }
+
 
 @app.post("/api/set_truck")
 async def set_truck(request: TruckRequest):
+    """Set current truck ID for tracking"""
     global current_truck_id
     current_truck_id = request.truck_id
+    return {"message": f"Truck ID set to {request.truck_id}"}
 
-@app.post("/api/capture_reject")
-async def capture_reject():
-    cam = get_camera()
-    with lock:
-        frame = cam.grab_frame()
-    if frame is None:
-            return JSONResponse(content={"error": "Failed to capture frame"}, status_code=500)
+
+@app.post("/api/manual_capture")
+async def manual_capture():
+    """Manually capture and detect defects in current frame"""
     
-    annotated_frame = draw_roi(frame.copy())
-
-    height, width, _ = frame.shape
-    bounding_box = {
-        "x_min": 0,
-        "y_min": 0,
-        "x_max":width,
-        "y_max": height
-    }
-
-    date_folder, timestamp = save_result(
+    # Get frame based on source type
+    if USE_IMAGE_SOURCE:
+        frame = cv2.imread(IMAGE_SOURCE_PATH)
+        if frame is None:
+            return JSONResponse(
+                content={"error": f"Failed to load image from {IMAGE_SOURCE_PATH}"}, 
+                status_code=500
+            )
+    else:
+        cam = get_camera()
+        with lock:
+            frame = cam.grab_frame()
+        
+        if frame is None:
+            return JSONResponse(
+                content={"error": "Failed to capture frame from camera"}, 
+                status_code=500
+            )
+    
+    # Run detection
+    results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+    
+    # Draw boxes & get defects
+    annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+    
+    if len(defects_found) == 0:
+        return JSONResponse(content={
+            "message": "No defects detected",
+            "defects": []
+        })
+    
+    # Filter small defects
+    valid_defects = [
+        d for d in defects_found 
+        if d['area'] >= DEFECT_MINIMUM_SIZE
+    ]
+    
+    if len(valid_defects) == 0:
+        return JSONResponse(content={
+            "message": "No significant defects detected (all too small)",
+            "defects": []
+        })
+    
+    # Save detection
+    primary_defect = max(valid_defects, key=lambda x: x['confidence'])
+    
+    date_folder, timestamp = handle_detection_result(
         annotated_frame,
-        "Rej",
-        1.0,
-        "FAIL",
-        manual_capture=True,
-        truck_id=current_truck_id,
-        bounding_box=bounding_box
+        primary_defect['class'],
+        primary_defect['confidence'],
+        primary_defect['severity'],
+        primary_defect['bbox'],
+         True, True, "wood_defect",
+        "",  # timestamp (auto-generate)
+        len(valid_defects),  # total_defects
+        valid_defects  # all_defects
     )
-
-    event_queue.put({
-        "id": timestamp,
-        "status": "FAIL",
-        "title": "FAIL Detected (Manual)",
-        "description": "Prediction=Rej (conf=1.00, manual capture)",
-        "timestamp": datetime.datetime.now().isoformat(),
-        "image_url": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
-        "capture_type": "manual",
-        "truck_id": current_truck_id,
-        "bounding_box": bounding_box
+    
+    # Update image_path for each defect
+    main_image_path = f"captures/results/{date_folder}/{timestamp}_manual.jpg"
+    for defect in valid_defects:
+        defect['image_path'] = main_image_path
+    
+    # Save cut frame also
+    results_dir = os.path.join("captures", "results", date_folder)
+    cut_path = os.path.join(results_dir, f"{timestamp}_manual_cut.jpg")
+    cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    
+    return JSONResponse(content={
+        "message": "Manual capture successful",
+        "timestamp": timestamp,
+        "total_defects": len(valid_defects),
+        "defects": valid_defects,
+        "primary_defect": primary_defect['class']
     })
 
-    # Payload for webhook
-    webhook_payload = {
-        "timestamp": datetime.datetime.now().isoformat(),
-        "image_path": f"captures/results/{date_folder}/{timestamp}_manual.jpg",
-        "prediction": "Rej",
-        "confidence": 1.0,
-        "status": "FAIL",
-        "capture_type": "manual",
-        "truck_id": current_truck_id,
-        "bounding_box": bounding_box
-    }
-
-    if ENABLE_WEBHOOK and main_loop:
-        print("Sending manual reject webhook...")
-        asyncio.run_coroutine_threadsafe(
-            send_webhook(webhook_payload),
-            main_loop
-        )
-    return JSONResponse(content={"message": "Reject frame captured"})
 
 @app.websocket("/ws/results")
 async def websocket_endpoint(websocket: WebSocket):
+    """WebSocket endpoint for real-time updates"""
     await websocket.accept()
     clients.append(websocket)
     try:
@@ -534,28 +622,114 @@ async def websocket_endpoint(websocket: WebSocket):
     except WebSocketDisconnect:
         clients.remove(websocket)
 
+
+# ===================== MAIN =====================
 if __name__ == "__main__":
     if "--api" in sys.argv:
+        source_info = f"IMAGE ({IMAGE_SOURCE_PATH})" if USE_IMAGE_SOURCE else "CAMERA"
         print(f"🚀 Running API mode on http://0.0.0.0:{RUNNING_PORT}")
-        start_scheduler()
-        uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT)
+        print(f"📷 Source: {source_info}")
+        uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT, reload=False)
     else:
-        start_scheduler()
-        cam = get_camera()
-        while True:
-            frame = cam.grab_frame()
+        # Standalone mode with OpenCV window
+        print("🚀 Running standalone mode (Press 'q' to quit, 's' to save)")
+        
+        if USE_IMAGE_SOURCE:
+            # Image source mode
+            print(f"📷 Loading image from: {IMAGE_SOURCE_PATH}")
+            frame = cv2.imread(IMAGE_SOURCE_PATH)
             if frame is None:
-                continue
-            results = model.track(frame, persist=True, conf=CONF_THRESHOLD,verbose=False)[0]
-            annotated_frame = draw_boxes(frame.copy(), results)
-            cv2.imshow("Camera", draw_roi(annotated_frame))
+                print(f"❌ Error: Cannot load image from {IMAGE_SOURCE_PATH}")
+                sys.exit(1)
             
-            trunk_results = trunk_model.track(frame, persist=True,verbose=False)[0]
-            trunk_annotated_frame = draw_boxes_for_trunk(frame.copy(), trunk_results)
-            cv2.imshow("Camera", draw_roi_for_trunk(annotated_frame))
+            print("✅ Image loaded successfully")
+            print("📝 Detection will run on this single image")
             
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
-                break
-        cam.disconnect()
-        cv2.destroyAllWindows()
+            # Run detection on image
+            results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+            annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+            
+            print(f"🔍 Found {len(defects_found)} defect(s)")
+            
+            # Show frames side by side
+            if frame.shape[1] > 800:
+                scale = 800 / frame.shape[1]
+                annotated_small = cv2.resize(annotated_frame, None, fx=scale, fy=scale)
+                cut_small = cv2.resize(cut_frame, None, fx=scale, fy=scale)
+            else:
+                annotated_small = annotated_frame
+                cut_small = cut_frame
+            
+            combined = np.hstack([annotated_small, cut_small])
+            cv2.imshow("Wood Defect Detection | Left: Annotated | Right: Cut", combined)
+            
+            print("💾 Press 's' to save, 'q' to quit")
+            
+            while True:
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("s") and len(defects_found) > 0:
+                    valid_defects = [d for d in defects_found if d['area'] >= DEFECT_MINIMUM_SIZE]
+                    if valid_defects:
+                        primary = max(valid_defects, key=lambda x: x['confidence'])
+                        _, ts = handle_detection_result(
+                            annotated_frame, primary['class'], primary['confidence'],
+                            primary['severity'], primary['bbox'],
+                             True, True, "wood_defect",
+                            "",  # timestamp
+                            len(valid_defects),  # total_defects
+                            valid_defects  # all_defects
+                        )
+                        print(f"✅ Saved: {ts}")
+            
+            cv2.destroyAllWindows()
+            
+        else:
+            # Camera source mode
+            print("📷 Connecting to HikRobot camera...")
+            cam = get_camera()
+            print("✅ Camera connected")
+            
+            while True:
+                frame = cam.grab_frame()
+                if frame is None:
+                    continue
+                
+                # Run detection
+                results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+                
+                # Draw boxes & apply cuts
+                annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+                
+                # Show frames side by side
+                if frame.shape[1] > 800:
+                    scale = 800 / frame.shape[1]
+                    annotated_small = cv2.resize(annotated_frame, None, fx=scale, fy=scale)
+                    cut_small = cv2.resize(cut_frame, None, fx=scale, fy=scale)
+                else:
+                    annotated_small = annotated_frame
+                    cut_small = cut_frame
+                
+                combined = np.hstack([annotated_small, cut_small])
+                cv2.imshow("Wood Defect Detection | Left: Annotated | Right: Cut", combined)
+                
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("s") and len(defects_found) > 0:
+                    valid_defects = [d for d in defects_found if d['area'] >= DEFECT_MINIMUM_SIZE]
+                    if valid_defects:
+                        primary = max(valid_defects, key=lambda x: x['confidence'])
+                        _, ts = handle_detection_result(
+                            annotated_frame, primary['class'], primary['confidence'],
+                            primary['severity'], primary['bbox'],
+                            True, True, "wood_defect",
+                            "",  # timestamp
+                            len(valid_defects),  # total_defects
+                            valid_defects  # all_defects
+                        )
+                        print(f"✅ Saved: {ts}")
+            
+            cam.disconnect()
+            cv2.destroyAllWindows()
