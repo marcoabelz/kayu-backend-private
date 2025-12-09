@@ -10,13 +10,21 @@ from ultralytics import YOLO  # type: ignore
 load_dotenv()
 
 # =====================================================
-# SOURCE CONFIGURATION (IMAGE or CAMERA)
+# SOURCE CONFIGURATION (IMAGE / VIDEO / CAMERA)
 # =====================================================
-USE_IMAGE_SOURCE = os.getenv("USE_IMAGE_SOURCE", "false").lower() == "true"
-IMAGE_SOURCE_PATH = os.getenv("IMAGE_SOURCE_PATH", "test_images/gambar2.jpg")
+# SOURCE_TYPE options: "image", "video", "camera"
+SOURCE_TYPE = os.getenv("SOURCE_TYPE", "camera").lower()
 
-# Jika USE_IMAGE_SOURCE=true, akan pakai image dari IMAGE_SOURCE_PATH
-# Jika USE_IMAGE_SOURCE=false, akan pakai HikRobot camera
+# Source paths
+IMAGE_SOURCE_PATH = os.getenv("IMAGE_SOURCE_PATH", "test_images/gambar2.jpg")
+VIDEO_SOURCE_PATH = os.getenv("VIDEO_SOURCE_PATH", "test_videos/wood_test.mp4")
+
+# Backward compatibility
+USE_IMAGE_SOURCE = os.getenv("USE_IMAGE_SOURCE", "false").lower() == "true"
+if USE_IMAGE_SOURCE:
+    SOURCE_TYPE = "image"
+
+print(f"📷 SOURCE TYPE: {SOURCE_TYPE.upper()}")
 
 # =====================================================
 # MODEL & CLASSES CONFIG

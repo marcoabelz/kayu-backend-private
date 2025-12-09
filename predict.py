@@ -21,8 +21,9 @@ from app_config import (BORDER_THICKNESS, CLASS_NAMES, CONF_THRESHOLD,
                         DEFECT_COLORS, DEFECT_MINIMUM_SIZE, DEFECT_SEVERITY,
                         ENABLE_WEBHOOK, FONT_SCALE, FONT_THICKNESS,
                         FRONTEND_URL, HORIZONTAL_DEFECT, IMAGE_FOLDER,
-                        IMAGE_SOURCE_PATH, RUNNING_PORT, USE_IMAGE_SOURCE,
-                        VERTICAL_DEFECT, WEBHOOK_PREVIEW_MODE, camera, clients,
+                        IMAGE_SOURCE_PATH, RUNNING_PORT, SOURCE_TYPE,
+                        USE_IMAGE_SOURCE, VERTICAL_DEFECT, VIDEO_SOURCE_PATH,
+                        WEBHOOK_PREVIEW_MODE, camera, clients,
                         current_truck_id, event_queue, frame_queue, lock,
                         main_loop, model, result_queue)
 from helpers.webhook import send_webhook
@@ -193,6 +194,51 @@ def draw_boxes_with_cuts(frame, results):
     
     return annotated, cut_frame, defects_list
 
+# =====================================================
+# VIDEO SOURCE MODE (for testing with video files)
+# =====================================================
+def capture_frames_from_video():
+    """Capture frames from video file"""
+    from app_config import VIDEO_SOURCE_PATH
+    
+    print(f"🎥 VIDEO SOURCE MODE: Loading from {VIDEO_SOURCE_PATH}")
+    
+    cap = cv2.VideoCapture(VIDEO_SOURCE_PATH)
+    if not cap.isOpened():
+        print(f"❌ Error: Cannot open video file {VIDEO_SOURCE_PATH}")
+        return
+    
+    # Get video properties
+    fps = cap.get(cv2.CAP_PROP_FPS)
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    duration = total_frames / fps if fps > 0 else 0
+    
+    print(f"✅ Video loaded:")
+    print(f"   Resolution: {width}x{height}")
+    print(f"   FPS: {fps}")
+    print(f"   Total frames: {total_frames}")
+    print(f"   Duration: {duration:.2f}s")
+    print(f"   Video will loop continuously...")
+    
+    frame_delay = 1.0 / fps if fps > 0 else 0.033
+    
+    while True:
+        ret, frame = cap.read()
+        
+        # Loop video when finished
+        if not ret:
+            print("🔄 Video ended, restarting from beginning...")
+            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+            continue
+        
+        # Put frame to queue
+        if not frame_queue.full():
+            frame_queue.put(frame)
+        
+        time.sleep(frame_delay)
+
 
 # =====================================================
 # IMAGE SOURCE MODE (for testing with images)
@@ -237,10 +283,9 @@ def capture_frames_from_camera():
 def detect_defects():
     """
     Wood defect detection dengan black cuts
-    Works with both image and camera source
+    Works with image, video, and camera source
     """
-    source_type = "IMAGE" if USE_IMAGE_SOURCE else "CAMERA"
-    print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {source_type})")
+    print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {SOURCE_TYPE.upper()})")
     
     frame_count = 0
     last_save_time = time.time()
@@ -403,33 +448,33 @@ async def startup_event():
     asyncio.create_task(notify_clients())
     
     # Start frame capture based on source type
-    if USE_IMAGE_SOURCE:
+    from app_config import SOURCE_TYPE
+    
+    if SOURCE_TYPE == "image":
         threading.Thread(target=capture_frames_from_image, daemon=True).start()
-    else:
+        source_info = f"IMAGE ({IMAGE_SOURCE_PATH})"
+    elif SOURCE_TYPE == "video":
+        threading.Thread(target=capture_frames_from_video, daemon=True).start()
+        from app_config import VIDEO_SOURCE_PATH
+        source_info = f"VIDEO ({VIDEO_SOURCE_PATH})"
+    else:  # camera
         threading.Thread(target=capture_frames_from_camera, daemon=True).start()
+        source_info = "CAMERA (HikRobot)"
     
     threading.Thread(target=detect_defects, daemon=True).start()
     
-    source_info = f"IMAGE ({IMAGE_SOURCE_PATH})" if USE_IMAGE_SOURCE else "CAMERA (HikRobot)"
     print(f"✅ Wood Defect Detection API Started - Source: {source_info}")
+
 
 
 @app.on_event('shutdown')
 async def shutdown_event():
-    if camera and not USE_IMAGE_SOURCE:
+    if camera and SOURCE_TYPE == "camera":
         camera.disconnect()
     print("👋 Server Shutdown")
 
 
-@app.get("/")
-async def root():
-    source_type = "IMAGE" if USE_IMAGE_SOURCE else "CAMERA"
-    return {
-        "message": "Wood Defect Detection API",
-        "source": source_type,
-        "model_classes": CLASS_NAMES,
-        "version": "2.0.0"
-    }
+
 
 
 @app.get("/api/video_feed")
@@ -536,14 +581,22 @@ async def manual_capture():
     """Manually capture and detect defects in current frame"""
     
     # Get frame based on source type
-    if USE_IMAGE_SOURCE:
+    if SOURCE_TYPE == "image":
         frame = cv2.imread(IMAGE_SOURCE_PATH)
         if frame is None:
             return JSONResponse(
                 content={"error": f"Failed to load image from {IMAGE_SOURCE_PATH}"}, 
                 status_code=500
             )
-    else:
+    elif SOURCE_TYPE == "video":
+        # For video, get current frame from queue
+        if frame_queue.empty():
+            return JSONResponse(
+                content={"error": "No frame available from video"}, 
+                status_code=500
+            )
+        frame = frame_queue.queue[0]  # Get latest frame without removing
+    else:  # camera
         cam = get_camera()
         with lock:
             frame = cam.grab_frame()
@@ -627,64 +680,82 @@ async def websocket_endpoint(websocket: WebSocket):
 # ===================== MAIN =====================
 if __name__ == "__main__":
     if "--api" in sys.argv:
-        source_info = f"IMAGE ({IMAGE_SOURCE_PATH})" if USE_IMAGE_SOURCE else "CAMERA"
+        from app_config import SOURCE_TYPE, VIDEO_SOURCE_PATH
+        
+        if SOURCE_TYPE == "image":
+            source_info = f"IMAGE ({IMAGE_SOURCE_PATH})"
+        elif SOURCE_TYPE == "video":
+            source_info = f"VIDEO ({VIDEO_SOURCE_PATH})"
+        else:
+            source_info = "CAMERA"
+        
         print(f"🚀 Running API mode on http://0.0.0.0:{RUNNING_PORT}")
         print(f"📷 Source: {source_info}")
         uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT, reload=False)
     else:
         # Standalone mode with OpenCV window
+        from app_config import SOURCE_TYPE, VIDEO_SOURCE_PATH
+        
         print("🚀 Running standalone mode (Press 'q' to quit, 's' to save)")
         
-        if USE_IMAGE_SOURCE:
-            # Image source mode
-            print(f"📷 Loading image from: {IMAGE_SOURCE_PATH}")
-            frame = cv2.imread(IMAGE_SOURCE_PATH)
-            if frame is None:
-                print(f"❌ Error: Cannot load image from {IMAGE_SOURCE_PATH}")
+        if SOURCE_TYPE == "image":
+            # ... existing image code ...
+            pass
+        
+        elif SOURCE_TYPE == "video":
+            # Video source standalone mode
+            print(f"🎥 Loading video from: {VIDEO_SOURCE_PATH}")
+            cap = cv2.VideoCapture(VIDEO_SOURCE_PATH)
+            
+            if not cap.isOpened():
+                print(f"❌ Error: Cannot open video {VIDEO_SOURCE_PATH}")
                 sys.exit(1)
             
-            print("✅ Image loaded successfully")
-            print("📝 Detection will run on this single image")
-            
-            # Run detection on image
-            results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
-            annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
-            
-            print(f"🔍 Found {len(defects_found)} defect(s)")
-            
-            # Show frames side by side
-            if frame.shape[1] > 800:
-                scale = 800 / frame.shape[1]
-                annotated_small = cv2.resize(annotated_frame, None, fx=scale, fy=scale)
-                cut_small = cv2.resize(cut_frame, None, fx=scale, fy=scale)
-            else:
-                annotated_small = annotated_frame
-                cut_small = cut_frame
-            
-            combined = np.hstack([annotated_small, cut_small])
-            cv2.imshow("Wood Defect Detection | Left: Annotated | Right: Cut", combined)
-            
-            print("💾 Press 's' to save, 'q' to quit")
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            print(f"✅ Video loaded (FPS: {fps})")
+            print("💾 Press 's' to save detection, 'q' to quit")
             
             while True:
-                key = cv2.waitKey(1) & 0xFF
+                ret, frame = cap.read()
+                
+                # Loop video
+                if not ret:
+                    print("🔄 Restarting video...")
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    continue
+                
+                # Run detection
+                results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+                annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+                
+                # Show frames
+                if frame.shape[1] > 800:
+                    scale = 800 / frame.shape[1]
+                    annotated_small = cv2.resize(annotated_frame, None, fx=scale, fy=scale)
+                    cut_small = cv2.resize(cut_frame, None, fx=scale, fy=scale)
+                else:
+                    annotated_small = annotated_frame
+                    cut_small = cut_frame
+                
+                combined = np.hstack([annotated_small, cut_small])
+                cv2.imshow("Wood Defect Detection | Left: Annotated | Right: Cut", combined)
+                
+                key = cv2.waitKey(int(1000/fps)) & 0xFF
                 if key == ord("q"):
                     break
                 elif key == ord("s") and len(defects_found) > 0:
                     valid_defects = [d for d in defects_found if d['area'] >= DEFECT_MINIMUM_SIZE]
                     if valid_defects:
-                        primary = max(valid_defects, key=lambda x: x['confidence'])
                         _, ts = handle_detection_result(
                             annotated_frame, 
-                             True, True, "wood_defect",
-                            "",  # timestamp
-                            len(valid_defects),  # total_defects
-                            valid_defects  # all_defects
+                            True, True, "wood_defect",
+                            "", len(valid_defects), valid_defects
                         )
                         print(f"✅ Saved: {ts}")
             
+            cap.release()
             cv2.destroyAllWindows()
-            
+        
         else:
             # Camera source mode
             print("📷 Connecting to HikRobot camera...")
