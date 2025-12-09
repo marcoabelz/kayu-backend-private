@@ -7,7 +7,7 @@ BACKEND_URL = str(os.getenv("BACKEND_URL", "http://localhost:2500"))
 BACKEND_API_VER = str(os.getenv("BACKEND_API_VER", "/api/v1"))
 
 async def send_webhook(data: dict):
-    url = f"{BACKEND_URL}{BACKEND_API_VER}/webhooks/qualitycontrols"
+    url = f"{BACKEND_URL}{BACKEND_API_VER}/webhooks/wood-quality-controls"
     print(f"Sending webhook to {url} with data: {data}")
     try:
         headers = {

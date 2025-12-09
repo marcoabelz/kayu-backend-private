@@ -11,9 +11,9 @@ from helpers.webhook import send_webhook
 
 def save_result(
         annotated_frame, 
-        defect_class,  # Changed from 'prediction' 
-        confidence, 
-        severity,  # Changed from 'ripeness_status'
+        # defect_class,  # Changed from 'prediction' 
+        # confidence, 
+        # severity,  # Changed from 'ripeness_status'
         truck_id=None, 
         bounding_box=None,
         manual_capture=False,
@@ -54,9 +54,9 @@ def save_result(
     meta = {
         "timestamp": datetime.datetime.now().isoformat(),
         "image_path": img_path,
-        "primary_defect": defect_class,
-        "confidence": round(confidence, 2),
-        "severity": severity,
+        # "primary_defect": defect_class,
+        # "confidence": round(confidence, 2),
+        # "severity": severity,
         "total_defects": total_defects,  # Total count
         "capture_type": suffix,
         "truck_id": truck_id,
@@ -74,27 +74,27 @@ def save_result(
         json.dump(meta, f, indent=2)
 
     # If HIGH or MEDIUM severity, also save to errors folder
-    if severity in ["HIGH", "MEDIUM"]:
-        errors_dir = os.path.join("captures", "errors", date_folder)
-        os.makedirs(errors_dir, exist_ok=True)
-        err_img_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
-        err_meta_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
+    # if severity in ["HIGH", "MEDIUM"]:
+    #     errors_dir = os.path.join("captures", "errors", date_folder)
+    #     os.makedirs(errors_dir, exist_ok=True)
+    #     err_img_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
+    #     err_meta_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
         
-        if save_image:
-            cv2.imwrite(err_img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    #     if save_image:
+    #         cv2.imwrite(err_img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         
-        with open(err_meta_path, "w") as ef:
-            json.dump(meta, ef, indent=2)
+    #     with open(err_meta_path, "w") as ef:
+    #         json.dump(meta, ef, indent=2)
 
     return date_folder, timestamp
 
 
 def handle_detection_result(
     annotated_frame,
-    defect_class,  # Changed from final_label
-    confidence,  # Changed from ripeness_confidence
-    severity,  # Changed from ripeness_status
-    bounding_box,
+    # defect_class,  # Changed from final_label
+    # confidence,  # Changed from ripeness_confidence
+    # severity,  # Changed from ripeness_status
+    # bounding_box,
     manual_capture=False,
     save_image=True,
     json_suffix="",
@@ -109,15 +109,15 @@ def handle_detection_result(
     - Send webhook if enabled
     """
     
-    print(f"💾 Saving detection: {defect_class} ({confidence:.2f}) - {severity} - Total: {total_defects}")
+    # print(f"💾 Saving detection: {defect_class} ({confidence:.2f}) - {severity} - Total: {total_defects}")
 
     date_folder, timestamp = save_result(
         annotated_frame,
-        defect_class,
-        confidence,
-        severity,
+        # defect_class,
+        # confidence,
+        # severity,
         truck_id=current_truck_id,
-        bounding_box=bounding_box,
+        # bounding_box=bounding_box,
         manual_capture=manual_capture,
         save_image=save_image,
         json_suffix=json_suffix, 
@@ -127,28 +127,28 @@ def handle_detection_result(
     )
 
     # Determine status for display
-    if severity == "HIGH":
-        status = "CRITICAL"
-    elif severity == "MEDIUM":
-        status = "WARNING"
-    else:
-        status = "INFO"
+    # if severity == "HIGH":
+    #     status = "CRITICAL"
+    # elif severity == "MEDIUM":
+    #     status = "WARNING"
+    # else:
+    #     status = "INFO"
 
     # Event untuk frontend (WebSocket)
     event_data = {
         "id": timestamp,
-        "status": status,
-        "severity": severity,
-        "confidence": round(confidence, 2),
+        # "status": status,
+        # "severity": severity,
+        # "confidence": round(confidence, 2),
         "total_defects": total_defects,
-        "title": f"{defect_class} Detected",
-        "description": f"{defect_class} ({severity}) - {total_defects} defect(s), conf={confidence:.2f}, truck={current_truck_id}",
+        # "title": f"{defect_class} Detected",
+        # "description": f"{defect_class} ({severity}) - {total_defects} defect(s), conf={confidence:.2f}, truck={current_truck_id}",
         "timestamp": datetime.datetime.now().isoformat(),
         "image_url": f"captures/results/{date_folder}/{timestamp}_{'manual' if manual_capture else 'auto'}.jpg",
         "capture_type": "manual" if manual_capture else "auto",
         "truck_id": current_truck_id,
-        "bounding_box": bounding_box,
-        "defect_class": defect_class,
+        # "bounding_box": bounding_box,
+        # "defect_class": defect_class,
     }
     
     event_queue.put(event_data)
@@ -157,13 +157,13 @@ def handle_detection_result(
     webhook_payload = {
         "timestamp": datetime.datetime.now().isoformat(),
         "image_path": f"captures/results/{date_folder}/{timestamp}_{'manual' if manual_capture else 'auto'}.jpg",
-        "primary_defect": defect_class,
-        "confidence": round(confidence, 2),
-        "severity": severity,
-        "status": status,
+        # "primary_defect": defect_class,
+        # "confidence": round(confidence, 2),
+        # "severity": severity,
+        # "status": status,
         "capture_type": "manual" if manual_capture else "auto",
         "truck_id": current_truck_id,
-        "bounding_box": bounding_box,
+        # "bounding_box": bounding_box,
     }
     
     # Send webhook if enabled

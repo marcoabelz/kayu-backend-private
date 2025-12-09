@@ -275,18 +275,18 @@ def detect_defects():
             ]
             
             if valid_defects:
-                # Ambil defect dengan confidence tertinggi sebagai primary
-                primary_defect = max(valid_defects, key=lambda x: x['confidence'])
+                # # Ambil defect dengan confidence tertinggi sebagai primary
+                # primary_defect = max(valid_defects, key=lambda x: x['confidence'])
                 
-                print(f"💾 SAVE: {len(valid_defects)} defect(s) found, primary={primary_defect['class']}")
+                # print(f"💾 SAVE: {len(valid_defects)} defect(s) found, primary={primary_defect['class']}")
                 
                 # Save detection result (annotated frame with boxes)
                 date_folder, timestamp = handle_detection_result(
                     annotated_frame,
-                    primary_defect['class'],
-                    primary_defect['confidence'],
-                    primary_defect['severity'],
-                    primary_defect['bbox'],
+                    # primary_defect['class'],
+                    # primary_defect['confidence'],
+                    # primary_defect['severity'],
+                    # primary_defect['bbox'],
                     False, # is_manual
                     True,  # save_image
                     "wood_defect",
@@ -313,16 +313,17 @@ def detect_defects():
                 
                 # Send webhook jika enabled
                 if main_loop:
+                    status = "PASS" if len(valid_defects) == 0 else "FAIL"
                     webhook_payload = {
                         "timestamp": datetime.datetime.now().isoformat(),
                         "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
                         "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
-                        "primary_defect": primary_defect['class'],
-                        "confidence": round(primary_defect['confidence'], 2),
-                        "severity": primary_defect['severity'],
+                        # "primary_defect": primary_defect['class'],
+                        # "confidence": round(primary_defect['confidence'], 2),
+                        # "severity": primary_defect['severity'],
                         "total_defects": len(valid_defects),
                         "all_defects": valid_defects,
-                        "status": "FAIL" if primary_defect['severity'] in ["HIGH", "MEDIUM"] else "WARNING",
+                        "status": status,
                         "capture_type": "auto",
                         "truck_id": current_truck_id,
                     }
@@ -582,10 +583,10 @@ async def manual_capture():
     
     date_folder, timestamp = handle_detection_result(
         annotated_frame,
-        primary_defect['class'],
-        primary_defect['confidence'],
-        primary_defect['severity'],
-        primary_defect['bbox'],
+        # primary_defect['class'],
+        # primary_defect['confidence'],
+        # primary_defect['severity'],
+        # primary_defect['bbox'],
          True, True, "wood_defect",
         "",  # timestamp (auto-generate)
         len(valid_defects),  # total_defects
@@ -674,8 +675,7 @@ if __name__ == "__main__":
                     if valid_defects:
                         primary = max(valid_defects, key=lambda x: x['confidence'])
                         _, ts = handle_detection_result(
-                            annotated_frame, primary['class'], primary['confidence'],
-                            primary['severity'], primary['bbox'],
+                            annotated_frame, 
                              True, True, "wood_defect",
                             "",  # timestamp
                             len(valid_defects),  # total_defects
@@ -722,8 +722,7 @@ if __name__ == "__main__":
                     if valid_defects:
                         primary = max(valid_defects, key=lambda x: x['confidence'])
                         _, ts = handle_detection_result(
-                            annotated_frame, primary['class'], primary['confidence'],
-                            primary['severity'], primary['bbox'],
+                            annotated_frame, 
                             True, True, "wood_defect",
                             "",  # timestamp
                             len(valid_defects),  # total_defects
