@@ -4,16 +4,16 @@ import json
 import os
 
 import cv2
+import numpy as np
 
-from app_config import ENABLE_WEBHOOK, current_truck_id, event_queue, main_loop
+from app_config import (ENABLE_WEBHOOK, HORIZONTAL_DEFECT, VERTICAL_DEFECT,
+                        current_truck_id, event_queue, main_loop)
 from helpers.webhook import send_webhook
+from services.bounding_box import expand_bbox_life_eye
 
 
 def save_result(
         annotated_frame, 
-        # defect_class,  # Changed from 'prediction' 
-        # confidence, 
-        # severity,  # Changed from 'ripeness_status'
         truck_id=None, 
         bounding_box=None,
         manual_capture=False,
@@ -54,9 +54,6 @@ def save_result(
     meta = {
         "timestamp": datetime.datetime.now().isoformat(),
         "image_path": img_path,
-        # "primary_defect": defect_class,
-        # "confidence": round(confidence, 2),
-        # "severity": severity,
         "total_defects": total_defects,  # Total count
         "capture_type": suffix,
         "truck_id": truck_id,
@@ -66,34 +63,18 @@ def save_result(
     # Add all_defects if provided
     if all_defects is not None:
         # Set image_path for each defect
-        for defect in all_defects:
-            defect['image_path'] = img_path
+        # for defect in all_defects:
+            # defect['image_path'] = img_path
         meta["all_defects"] = all_defects
     
     with open(meta_path, "w") as f:
         json.dump(meta, f, indent=2)
-
-    # If HIGH or MEDIUM severity, also save to errors folder
-    # if severity in ["HIGH", "MEDIUM"]:
-    #     errors_dir = os.path.join("captures", "errors", date_folder)
-    #     os.makedirs(errors_dir, exist_ok=True)
-    #     err_img_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.jpg")
-    #     err_meta_path = os.path.join(errors_dir, f"{timestamp}_{suffix}.json")
-        
-    #     if save_image:
-    #         cv2.imwrite(err_img_path, annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-        
-    #     with open(err_meta_path, "w") as ef:
-    #         json.dump(meta, ef, indent=2)
 
     return date_folder, timestamp
 
 
 def handle_detection_result(
     annotated_frame,
-    # defect_class,  # Changed from final_label
-    # confidence,  # Changed from ripeness_confidence
-    # severity,  # Changed from ripeness_status
     # bounding_box,
     manual_capture=False,
     save_image=True,
@@ -108,16 +89,12 @@ def handle_detection_result(
     - Push to event queue for websocket
     - Send webhook if enabled
     """
+    print(f"ALL DEFECTS : {all_defects}")
     
-    # print(f"💾 Saving detection: {defect_class} ({confidence:.2f}) - {severity} - Total: {total_defects}")
 
     date_folder, timestamp = save_result(
         annotated_frame,
-        # defect_class,
-        # confidence,
-        # severity,
         truck_id=current_truck_id,
-        # bounding_box=bounding_box,
         manual_capture=manual_capture,
         save_image=save_image,
         json_suffix=json_suffix, 
@@ -126,29 +103,14 @@ def handle_detection_result(
         all_defects=all_defects
     )
 
-    # Determine status for display
-    # if severity == "HIGH":
-    #     status = "CRITICAL"
-    # elif severity == "MEDIUM":
-    #     status = "WARNING"
-    # else:
-    #     status = "INFO"
-
     # Event untuk frontend (WebSocket)
     event_data = {
         "id": timestamp,
-        # "status": status,
-        # "severity": severity,
-        # "confidence": round(confidence, 2),
         "total_defects": total_defects,
-        # "title": f"{defect_class} Detected",
-        # "description": f"{defect_class} ({severity}) - {total_defects} defect(s), conf={confidence:.2f}, truck={current_truck_id}",
         "timestamp": datetime.datetime.now().isoformat(),
         "image_url": f"captures/results/{date_folder}/{timestamp}_{'manual' if manual_capture else 'auto'}.jpg",
         "capture_type": "manual" if manual_capture else "auto",
         "truck_id": current_truck_id,
-        # "bounding_box": bounding_box,
-        # "defect_class": defect_class,
     }
     
     event_queue.put(event_data)
@@ -157,13 +119,8 @@ def handle_detection_result(
     webhook_payload = {
         "timestamp": datetime.datetime.now().isoformat(),
         "image_path": f"captures/results/{date_folder}/{timestamp}_{'manual' if manual_capture else 'auto'}.jpg",
-        # "primary_defect": defect_class,
-        # "confidence": round(confidence, 2),
-        # "severity": severity,
-        # "status": status,
         "capture_type": "manual" if manual_capture else "auto",
         "truck_id": current_truck_id,
-        # "bounding_box": bounding_box,
     }
     
     # Send webhook if enabled
@@ -175,3 +132,90 @@ def handle_detection_result(
         )
 
     return date_folder, timestamp
+
+def save_individual_defects(original_frame, defects_list, results_dir, timestamp):
+    """
+    Save cropped image for each defect
+    Returns updated defects_list with individual image paths
+    """
+    if len(defects_list) == 0:
+        return defects_list
+    
+    updated_defects = []
+    
+    for idx, defect in enumerate(defects_list, start=1):
+        bbox = defect['bbox']
+        x1, y1, x2, y2 = bbox['x_min'], bbox['y_min'], bbox['x_max'], bbox['y_max']
+        
+        # Add padding to crop (10% of bbox size)
+        pad_x = int((x2 - x1) * 0.1)
+        pad_y = int((y2 - y1) * 0.1)
+        
+        # Clamp to image bounds
+        H, W = original_frame.shape[:2]
+        x1_crop = max(0, x1 - pad_x)
+        y1_crop = max(0, y1 - pad_y)
+        x2_crop = min(W, x2 + pad_x)
+        y2_crop = min(H, y2 + pad_y)
+        
+        # Crop defect region
+        defect_crop = original_frame[y1_crop:y2_crop, x1_crop:x2_crop]
+        
+        # Generate filename
+        defect_class = defect['class'].lower().replace(' ', '_')
+        defect_filename = f"{timestamp}_auto_defect_{idx}_{defect_class}.jpg"
+        defect_path = os.path.join(results_dir, defect_filename)
+        
+        # Save cropped image
+        cv2.imwrite(defect_path, defect_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        
+        # Update defect with individual image path
+        defect_copy = defect.copy()
+        defect_copy['image_path'] = f"captures/results/{os.path.basename(results_dir)}/{defect_filename}"
+        defect_copy['crop_coords'] = {
+            'x_min': x1_crop,
+            'y_min': y1_crop,
+            'x_max': x2_crop,
+            'y_max': y2_crop
+        }
+        
+        updated_defects.append(defect_copy)
+    
+    return updated_defects
+
+
+def create_defect_only_image(original_frame, defects_list):
+    """
+    Create image showing only defect bands (like img_keep from reference)
+    Non-defect areas are black
+    """
+    H, W = original_frame.shape[:2]
+    img_keep = np.zeros_like(original_frame)
+    
+    for defect in defects_list:
+        bbox = defect['bbox']
+        x1, y1, x2, y2 = bbox['x_min'], bbox['y_min'], bbox['x_max'], bbox['y_max']
+        label = defect['class']
+        
+        # Expand Life Eye bbox
+        if label.lower() == "life eye":
+            x1, y1, x2, y2 = expand_bbox_life_eye((x1, y1, x2, y2), H, W)
+        
+        # Clamp coordinates
+        x1 = max(0, min(x1, W))
+        x2 = max(0, min(x2, W))
+        y1 = max(0, min(y1, H))
+        y2 = max(0, min(y2, H))
+        
+        # Check if horizontal or vertical defect
+        is_horizontal = any(label.lower() == h.lower() for h in HORIZONTAL_DEFECT)
+        is_vertical = any(label.lower() == v.lower() for v in VERTICAL_DEFECT)
+        
+        if is_horizontal and y1 < y2:
+            # Keep only horizontal band
+            img_keep[y1:y2, :, :] = original_frame[y1:y2, :, :]
+        elif is_vertical and x1 < x2:
+            # Keep only vertical band
+            img_keep[:, x1:x2, :] = original_frame[:, x1:x2, :]
+    
+    return img_keep

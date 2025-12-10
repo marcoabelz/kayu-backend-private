@@ -18,6 +18,7 @@ SOURCE_TYPE = os.getenv("SOURCE_TYPE", "camera").lower()
 # Source paths
 IMAGE_SOURCE_PATH = os.getenv("IMAGE_SOURCE_PATH", "test_images/gambar2.jpg")
 VIDEO_SOURCE_PATH = os.getenv("VIDEO_SOURCE_PATH", "test_videos/wood_test.mp4")
+VIDEO_LOOP = os.getenv("VIDEO_LOOP", "true").lower() == "true"
 
 # Backward compatibility
 USE_IMAGE_SOURCE = os.getenv("USE_IMAGE_SOURCE", "false").lower() == "true"
@@ -44,27 +45,7 @@ VERTICAL_DEFECT = ["marrow"]
 # =====================================================
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.5"))
 DEFECT_MINIMUM_SIZE = int(os.getenv("DEFECT_MINIMUM_SIZE", "100"))  # pixels
-
-# =====================================================
-# DEFECT COLORS (BGR format for OpenCV)
-# =====================================================
-DEFECT_COLORS = {
-    "dead eye": (0, 0, 255),        # Bright Red (super kontras di kayu)
-    "live eye": (0, 255, 255),      # Neon Yellow (paling keliatan)
-    "marrow": (0, 255, 0),          # Neon Green (muda, sangat kontras)
-    "pin hole": (255, 0, 255),      # Magenta / Pink Neon (kontras banget)
-}
-
-
-# =====================================================
-# DEFECT SEVERITY LEVELS
-# =====================================================
-DEFECT_SEVERITY = {
-    "dead eye": "HIGH",
-    "live eye": "MEDIUM",
-    "marrow": "MEDIUM",
-    "pin hole": "LOW",
-}
+SAVE_MODE = os.getenv("SAVE_MODE", "all").lower()  # Options: all, defect_only
 
 # =====================================================
 # VISUALIZATION CONFIG
@@ -103,10 +84,31 @@ DESTINATION_UPLOAD = os.getenv("DESTINATION_UPLOAD", "/home/admin-pc/Pictures")
 UPLOAD_HOUR = int(os.getenv("UPLOAD_HOUR", "0"))
 UPLOAD_MINUTE = int(os.getenv("UPLOAD_MINUTE", "0"))
 
+# Tracking config
+TRACK_PERSISTENCE_TIME = float(os.getenv("TRACK_PERSISTENCE_TIME", "5.0"))  
+MOVEMENT_THRESHOLD = int(os.getenv("MOVEMENT_THRESHOLD", "50")) 
+SAVE_COOLDOWN = float(os.getenv("SAVE_COOLDOWN", "3.0"))  
+IOU_THRESHOLD = float(os.getenv("IOU_THRESHOLD", "0.8"))
+
 # =====================================================
-# MODEL INITIALIZATION
+# DEFECT COLORS (BGR format for OpenCV)
 # =====================================================
-print(f"🔥 Loading YOLO model from: {WOOD_MODEL_PATH}")
+DEFECT_COLORS = {
+    "dead eye": (0, 0, 255),        # Bright Red (super kontras di kayu)
+    "live eye": (0, 255, 255),      # Neon Yellow (paling keliatan)
+    "marrow": (0, 255, 0),          # Neon Green (muda, sangat kontras)
+    "pin hole": (255, 0, 255),      # Magenta / Pink Neon (kontras banget)
+}
+
+# =====================================================
+# DEFECT SEVERITY LEVELS
+# =====================================================
+DEFECT_SEVERITY = {
+    "dead eye": "HIGH",
+    "live eye": "MEDIUM",
+    "marrow": "MEDIUM",
+    "pin hole": "LOW",
+}
 
 # Check CUDA availability
 USE_CUDA = torch.cuda.is_available()
@@ -133,8 +135,10 @@ if device == 'cuda':
 else:
     model.to(device)
 
+print(f"🔥 Loading YOLO model from: {WOOD_MODEL_PATH}")
 print(f"✅ Model loaded successfully on {device}")
 print(f"📦 Model classes: {model.names}")
+print(f" Detect mode: {SAVE_MODE.upper()}")
 
 # Verify class names match
 if len(model.names) != len(CLASS_NAMES):

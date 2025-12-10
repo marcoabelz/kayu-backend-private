@@ -17,18 +17,22 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from app_config import (BORDER_THICKNESS, CLASS_NAMES, CONF_THRESHOLD,
-                        DEFECT_COLORS, DEFECT_MINIMUM_SIZE, DEFECT_SEVERITY,
-                        ENABLE_WEBHOOK, FONT_SCALE, FONT_THICKNESS,
-                        FRONTEND_URL, HORIZONTAL_DEFECT, IMAGE_FOLDER,
-                        IMAGE_SOURCE_PATH, RUNNING_PORT, SOURCE_TYPE,
-                        USE_IMAGE_SOURCE, VERTICAL_DEFECT, VIDEO_SOURCE_PATH,
-                        WEBHOOK_PREVIEW_MODE, camera, clients,
-                        current_truck_id, event_queue, frame_queue, lock,
-                        main_loop, model, result_queue)
-from helpers.webhook import send_webhook
-from services.hikrobot_camera import HikrobotCamera
-from services.save_detection_result import handle_detection_result
+from app_config import (CONF_THRESHOLD, DEFECT_MINIMUM_SIZE, ENABLE_WEBHOOK,
+                        FRONTEND_URL, IMAGE_SOURCE_PATH, RUNNING_PORT,
+                        SOURCE_TYPE, VIDEO_SOURCE_PATH, WEBHOOK_PREVIEW_MODE,
+                        camera, clients, current_truck_id, event_queue,
+                        frame_queue, lock, main_loop, model, result_queue)
+from helpers.tracking import (cleanup_old_tracks, is_same_object,
+                              last_frame_time, should_skip_duplicate,
+                              tracked_objects, update_last_saved_tracks)
+from helpers.webhook import preview_webhook, send_webhook
+from services.bounding_box import draw_boxes_with_cuts
+from services.camera_source import capture_frames_from_camera, get_camera
+from services.image_source import capture_frames_from_image
+from services.save_detection_result import (create_defect_only_image,
+                                            handle_detection_result,
+                                            save_individual_defects)
+from services.video_source import capture_frames_from_video
 
 
 class TruckRequest(BaseModel):
@@ -41,353 +45,237 @@ logging.getLogger("ultralytics").setLevel(logging.WARNING)
 for folder in ["captures", os.path.join("captures", "results"), os.path.join("captures", "errors")]:
     os.makedirs(folder, exist_ok=True)
 
-
-def get_camera():
-    """Initialize HikRobot camera"""
-    global camera
-    if camera is None:
-        camera = HikrobotCamera()
-        camera.connect()
-    return camera
-
-
-def get_defect_color(label):
-    """Get color for defect type from config"""
-    return DEFECT_COLORS.get(label.lower(), (0, 255, 0))
-
-
-def get_defect_severity(label):
-    """Get severity level for defect type from config"""
-    return DEFECT_SEVERITY.get(label.lower(), "UNKNOWN")
-
-
-def preview_webhook(payload):
-    """
-    Preview webhook payload in console and save to file
-    Useful for frontend integration testing
-    """
-    print("\n" + "="*80)
-    print("📡 WEBHOOK PAYLOAD PREVIEW")
-    print("="*80)
-    print(json.dumps(payload, indent=2, ensure_ascii=False))
-    print("="*80 + "\n")
-    
-    # Save to file for easy reference
-    preview_dir = "webhook_previews"
-    os.makedirs(preview_dir, exist_ok=True)
-    
-    timestamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-    preview_file = os.path.join(preview_dir, f"webhook_{timestamp}.json")
-    
-    with open(preview_file, "w") as f:
-        json.dump(payload, f, indent=2, ensure_ascii=False)
-    
-    print(f"💾 Webhook preview saved to: {preview_file}\n")
-
-
-def expand_bbox_life_eye(box, img_h, img_w):
-    """Expand bounding box khusus untuk Life Eye (25% up, 60% down)"""
-    x1, y1, x2, y2 = map(int, box)
-    h = y2 - y1
-
-    extra_up = int(0.25 * h)   # 25% ke atas
-    extra_down = int(0.60 * h)   # 60% ke bawah
-
-    y1_new = max(0, y1 - extra_up)
-    y2_new = min(img_h, y2 + extra_down)
-
-    return x1, y1_new, x2, y2_new
-
-
-def apply_black_cut(img, box, direction="horizontal"):
-    """Apply black cut untuk horizontal atau vertical defects"""
-    H, W = img.shape[:2]
-    x1, y1, x2, y2 = map(int, box)
-    overlay = img.copy()
-
-    if direction == "horizontal":
-        # FULL WIDTH kiri → kanan
-        cv2.rectangle(overlay, (0, y1), (W, y2), (0, 0, 0), -1)
-    elif direction == "vertical":
-        # FULL HEIGHT atas → bawah
-        cv2.rectangle(overlay, (x1, 0), (x2, H), (0, 0, 0), -1)
-
-    return overlay
-
-
-def draw_boxes_with_cuts(frame, results):
-    """
-    Draw bounding boxes AND apply black cuts based on defect type
-    Returns: (annotated_frame, cut_frame, defects_list)
-    """
-    H, W = frame.shape[:2]
-    annotated = frame.copy()
-    cut_frame = frame.copy()
-    defects_list = []
-    
-    if results.boxes is None or len(results.boxes) == 0:
-        return annotated, cut_frame, defects_list
-    
-    for box in results.boxes:
-        x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
-        cls_id = int(box.cls[0])
-        
-        # IMPORTANT: Pastikan cls_id tidak out of range
-        if cls_id >= len(CLASS_NAMES):
-            print(f"⚠️ WARNING: Invalid class ID {cls_id}, skipping...")
-            continue
-            
-        label = CLASS_NAMES[cls_id]  # Pakai CLASS_NAMES dari config
-        score = float(box.conf[0])
-        
-        # Get color based on defect type (case-insensitive)
-        color = get_defect_color(label)
-        
-        # Calculate defect area
-        defect_width = x2 - x1
-        defect_height = y2 - y1
-        defect_area = defect_width * defect_height
-        
-        # Draw bounding box on annotated frame
-        cv2.rectangle(annotated, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
-        
-        # Prepare text
-        text = f"{label} ({score:.2f})"
-        (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
-        
-        # Draw text background
-        cv2.rectangle(annotated, (x1, y1 - th - 10), (x1 + tw, y1), color, -1)
-        
-        # Draw text
-        cv2.putText(
-            annotated, text, (x1, y1 - 5),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            FONT_SCALE, (255, 255, 255),
-            FONT_THICKNESS
-        )
-        
-        # Apply black cuts based on defect type (case-insensitive matching)
-        label_lower = label.lower()
-        if label_lower == "life eye":
-            box_to_use = expand_bbox_life_eye((x1, y1, x2, y2), H, W)
-        else:
-            box_to_use = (x1, y1, x2, y2)
-        
-        # Check if label is in horizontal or vertical defect list
-        is_horizontal = any(label_lower == h.lower() for h in HORIZONTAL_DEFECT)
-        is_vertical = any(label_lower == v.lower() for v in VERTICAL_DEFECT)
-        
-        if is_horizontal:
-            cut_frame = apply_black_cut(cut_frame, box_to_use, "horizontal")
-        elif is_vertical:
-            cut_frame = apply_black_cut(cut_frame, box_to_use, "vertical")
-        
-        # Collect defect info
-        defects_list.append({
-            "class": label,
-            "confidence": score,
-            "severity": get_defect_severity(label),
-            "bbox": {"x_min": x1, "y_min": y1, "x_max": x2, "y_max": y2},
-            "area": defect_area,
-            "image_path": None  # Will be set after saving
-        })
-    
-    return annotated, cut_frame, defects_list
-
-# =====================================================
-# VIDEO SOURCE MODE (for testing with video files)
-# =====================================================
-def capture_frames_from_video():
-    """Capture frames from video file"""
-    from app_config import VIDEO_SOURCE_PATH
-    
-    print(f"🎥 VIDEO SOURCE MODE: Loading from {VIDEO_SOURCE_PATH}")
-    
-    cap = cv2.VideoCapture(VIDEO_SOURCE_PATH)
-    if not cap.isOpened():
-        print(f"❌ Error: Cannot open video file {VIDEO_SOURCE_PATH}")
-        return
-    
-    # Get video properties
-    fps = cap.get(cv2.CAP_PROP_FPS)
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    duration = total_frames / fps if fps > 0 else 0
-    
-    print(f"✅ Video loaded:")
-    print(f"   Resolution: {width}x{height}")
-    print(f"   FPS: {fps}")
-    print(f"   Total frames: {total_frames}")
-    print(f"   Duration: {duration:.2f}s")
-    print(f"   Video will loop continuously...")
-    
-    frame_delay = 1.0 / fps if fps > 0 else 0.033
-    
-    while True:
-        ret, frame = cap.read()
-        
-        # Loop video when finished
-        if not ret:
-            print("🔄 Video ended, restarting from beginning...")
-            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-            continue
-        
-        # Put frame to queue
-        if not frame_queue.full():
-            frame_queue.put(frame)
-        
-        time.sleep(frame_delay)
-
-
-# =====================================================
-# IMAGE SOURCE MODE (for testing with images)
-# =====================================================
-def capture_frames_from_image():
-    """Capture frames from image file (loops the same image)"""
-    print(f"📷 IMAGE SOURCE MODE: Loading from {IMAGE_SOURCE_PATH}")
-    
-    img = cv2.imread(IMAGE_SOURCE_PATH)
-    if img is None:
-        print(f"❌ Error: Cannot load image from {IMAGE_SOURCE_PATH}")
-        return
-    
-    print(f"✅ Image loaded: {img.shape}")
-    
-    while True:
-        # Put the same image to queue (simulating camera)
-        if not frame_queue.full():
-            frame_queue.put(img.copy())
-        time.sleep(0.033)  # ~30 FPS simulation
-
-
-# =====================================================
-# CAMERA SOURCE MODE (for production with HikRobot)
-# =====================================================
-def capture_frames_from_camera():
-    """Capture frames from HikRobot camera"""
-    print("📷 CAMERA SOURCE MODE: Connecting to HikRobot camera...")
-    cam = get_camera()
-    print("✅ Camera connected")
-    
-    while True:
-        with lock:
-            frame = cam.grab_frame()
-        if frame is None:
-            continue
-        if not frame_queue.full():
-            frame_queue.put(frame)
-        time.sleep(0.001)
-
-
 def detect_defects():
-    """
-    Wood defect detection dengan black cuts
-    Works with image, video, and camera source
-    """
+    """Enhanced detection with configurable save mode"""
+    from app_config import SAVE_MODE
+    
     print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {SOURCE_TYPE.upper()})")
+    print(f"🎯 Enhanced: NMS applied BEFORE drawing + payload")
+    print(f"📁 Save Mode: {SAVE_MODE.upper()}")
     
     frame_count = 0
     last_save_time = time.time()
-    save_interval = 1.0  # Save deteksi tiap 1 detik
+    save_interval = 1.0
+    last_cleanup_time = time.time()
+    last_activity_check = time.time()
     
     while True:
         if frame_queue.empty():
             time.sleep(0.001)
+            current_time = time.time()
+            if current_time - last_activity_check > 5.0:
+                time_since_last_frame = current_time - last_frame_time
+                if time_since_last_frame > 5.0:
+                    print(f"⚠️  No frames for {time_since_last_frame:.1f}s")
+                last_activity_check = current_time
             continue
         
         frame = frame_queue.get()
+        if frame is None:
+            print("🎬 Video ended")
+            break
+        
         frame_count += 1
-        
-        # Run YOLO detection
-        results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
-        
-        # Draw boxes & apply cuts
-        annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
-        
-        # Check if we should save (ada defect + sudah lewat interval)
         current_time = time.time()
-        should_save = (
-            len(defects_found) > 0 and
-            (current_time - last_save_time) >= save_interval
+        last_activity_check = current_time
+        
+        # YOLO tracking
+        results = model.track(
+            frame, 
+            conf=CONF_THRESHOLD,
+            persist=True,
+            tracker="bytetrack.yaml",
+            verbose=False
+        )[0]
+        
+        # Draw boxes with NMS applied
+        annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(
+            frame, results, 
+            apply_nms=True,
+            iou_threshold=0.8
         )
         
-        if should_save:
-            # Filter small defects
+        # ==========================================
+        # 🔧 CONFIGURABLE SAVE LOGIC
+        # ==========================================
+        if SAVE_MODE == "defect_only":
+            # Original behavior: only save when defects detected
+            should_check_save = (
+                len(defects_found) > 0 and
+                (current_time - last_save_time) >= save_interval
+            )
+        else:  # SAVE_MODE == "all"
+            # Save everything: both PASS and FAIL
+            should_check_save = (current_time - last_save_time) >= save_interval
+        
+        if should_check_save:
+            # Filter by size
             valid_defects = [
                 d for d in defects_found 
                 if d['area'] >= DEFECT_MINIMUM_SIZE
             ]
             
-            if valid_defects:
-                # # Ambil defect dengan confidence tertinggi sebagai primary
-                # primary_defect = max(valid_defects, key=lambda x: x['confidence'])
+            # Determine status
+            status = "FAIL" if len(valid_defects) > 0 else "PASS"
+            
+            # ==========================================
+            # Handle based on status
+            # ==========================================
+            if status == "FAIL":
+            # Extract track_ids for defects
+                track_ids = [d.get('track_id') for d in valid_defects if 'track_id' in d]
+                track_ids = [tid for tid in track_ids if tid is not None]
                 
-                # print(f"💾 SAVE: {len(valid_defects)} defect(s) found, primary={primary_defect['class']}")
-                
-                # Save detection result (annotated frame with boxes)
-                date_folder, timestamp = handle_detection_result(
-                    annotated_frame,
-                    # primary_defect['class'],
-                    # primary_defect['confidence'],
-                    # primary_defect['severity'],
-                    # primary_defect['bbox'],
-                    False, # is_manual
-                    True,  # save_image
-                    "wood_defect",
-                    "",  # timestamp (auto-generate)
-                    len(valid_defects),  # total_defects
-                    valid_defects  # all_defects (will update image_path inside)
+                # Duplicate check for defects
+                should_skip, skip_reason = should_skip_duplicate(
+                    track_ids,
+                    current_time,
+                    cooldown=3.0,
                 )
                 
-                # Update image_path for each defect
-                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                for defect in valid_defects:
-                    defect['image_path'] = main_image_path
+                if should_skip:
+                    if frame_count % 30 == 0:
+                        print(f"⏭️  SKIP: {skip_reason}")
+                    
+                    for tid in track_ids:
+                        if tid in tracked_objects:
+                            tracked_objects[tid]["last_seen"] = current_time
+                    
+                    last_save_time = current_time
+                    continue
                 
-                # OPTIONAL: Save cut frame juga (dengan suffix _cut)
+                # SAVE FAIL
+                print(f"💾 SAVE: {len(valid_defects)} defect(s), tracks: {track_ids}, status: FAIL")
+                
+                # Get original frame (without annotations)
+                original_frame = frame.copy()
+                
+                # ==========================================
+                # 🔧 STEP 1: Prepare timestamp & paths FIRST
+                # ==========================================
                 date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+                timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
                 results_dir = os.path.join("captures", "results", date_folder)
+                os.makedirs(results_dir, exist_ok=True)
+                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                
+                # ==========================================
+                # 🔧 STEP 2: Save additional images BEFORE handle_detection_result
+                # ==========================================
+                
+                # 1. Save cut frame
                 cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
                 cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                 
-                # Update image_path for each defect (for webhook)
-                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                for defect in valid_defects:
-                    defect['image_path'] = main_image_path
+                # 2. Save defect-only image
+                defect_only_frame = create_defect_only_image(original_frame, valid_defects)
+                defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
+                cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
                 
-                # Send webhook jika enabled
-                if main_loop:
-                    status = "PASS" if len(valid_defects) == 0 else "FAIL"
+                # 3. Save individual defect crops (NOW results_dir and timestamp exist!)
+                valid_defects = save_individual_defects(
+                    original_frame, 
+                    valid_defects, 
+                    results_dir, 
+                    timestamp
+                )
+                
+                print(f"VALID DEFECTS AFTER CROP: {[d.get('image_path') for d in valid_defects]}")
+                
+                # ==========================================
+                # 🔧 STEP 3: Save main image & JSON with complete defects
+                # ==========================================
+                handle_detection_result(
+                    annotated_frame,
+                    False, True, "wood_defect",
+                    timestamp,  # Pass existing timestamp
+                    len(valid_defects), 
+                    valid_defects  # Already has image_path filled
+                )
+                
+                # Update tracking
+                for defect in valid_defects:
+                    if 'track_id' in defect and defect['track_id'] is not None:
+                        tid = defect['track_id']
+                        bbox = defect['bbox']
+                        current_bbox = (
+                            bbox['x_min'], bbox['y_min'],
+                            bbox['x_max'], bbox['y_max']
+                        )
+                        is_same_object(tid, current_bbox, current_time)
+                
+                update_last_saved_tracks(track_ids, current_time)
+                
+                # ==========================================
+                # Webhook with updated defect info
+                # ==========================================
+                if main_loop and ENABLE_WEBHOOK:
                     webhook_payload = {
                         "timestamp": datetime.datetime.now().isoformat(),
-                        "image_path": f"captures/results/{date_folder}/{timestamp}_auto.jpg",
+                        "image_path": main_image_path,
                         "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
-                        # "primary_defect": primary_defect['class'],
-                        # "confidence": round(primary_defect['confidence'], 2),
-                        # "severity": primary_defect['severity'],
+                        "image_defect_only_path": f"captures/results/{date_folder}/{timestamp}_auto_defect_only.jpg",
                         "total_defects": len(valid_defects),
                         "all_defects": valid_defects,
-                        "status": status,
+                        "status": "FAIL",
                         "capture_type": "auto",
                         "truck_id": current_truck_id,
+                        "track_ids": track_ids
                     }
                     
-                    # Preview webhook if enabled
                     if WEBHOOK_PREVIEW_MODE:
                         preview_webhook(webhook_payload)
                     
-                    # Send webhook if enabled
-                    if ENABLE_WEBHOOK:
-                        print("📡 Sending webhook...")
-                        asyncio.run_coroutine_threadsafe(
-                            send_webhook(webhook_payload),
-                            main_loop
-                        )
+                    print(f"📡 Webhook: {len(valid_defects)} defects")
+                    asyncio.run_coroutine_threadsafe(
+                        send_webhook(webhook_payload),
+                        main_loop
+                    )
+            
+            else:  # status == "PASS"
+                # SAVE PASS (only when SAVE_MODE == "all")
+                print(f"💾 SAVE: No defects, status: PASS")
                 
-                last_save_time = current_time
+                date_folder, timestamp = handle_detection_result(
+                    annotated_frame,
+                    False, True, "wood_pass",  # Different category
+                    "", 0, []  # No defects
+                )
+                
+                # Update paths
+                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                
+                # Webhook for PASS
+                if main_loop and ENABLE_WEBHOOK:
+                    webhook_payload = {
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "image_path": main_image_path,
+                        "image_cut_path": None,  # No cut frame for PASS
+                        "total_defects": 0,
+                        "all_defects": [],
+                        "status": "PASS",
+                        "capture_type": "auto",
+                        "truck_id": current_truck_id,
+                        "track_ids": []
+                    }
+                    
+                    if WEBHOOK_PREVIEW_MODE:
+                        preview_webhook(webhook_payload)
+                    
+                    print(f"📡 Webhook: PASS status")
+                    asyncio.run_coroutine_threadsafe(
+                        send_webhook(webhook_payload),
+                        main_loop
+                    )
+            
+            last_save_time = current_time
         
-        # Streaming (show annotated frame)
+        # Cleanup
+        if current_time - last_cleanup_time > 10.0:
+            cleanup_old_tracks(current_time)
+            last_cleanup_time = current_time
+        
+        # Stream - annotated_frame already NMS-filtered
         _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
         if result_queue.full():
             try:
@@ -395,7 +283,6 @@ def detect_defects():
             except:
                 pass
         result_queue.put(buffer.tobytes())
-
 
 def generate_frames():
     """Generate frames for video streaming"""
@@ -448,14 +335,12 @@ async def startup_event():
     asyncio.create_task(notify_clients())
     
     # Start frame capture based on source type
-    from app_config import SOURCE_TYPE
     
     if SOURCE_TYPE == "image":
         threading.Thread(target=capture_frames_from_image, daemon=True).start()
         source_info = f"IMAGE ({IMAGE_SOURCE_PATH})"
     elif SOURCE_TYPE == "video":
         threading.Thread(target=capture_frames_from_video, daemon=True).start()
-        from app_config import VIDEO_SOURCE_PATH
         source_info = f"VIDEO ({VIDEO_SOURCE_PATH})"
     else:  # camera
         threading.Thread(target=capture_frames_from_camera, daemon=True).start()
@@ -636,10 +521,6 @@ async def manual_capture():
     
     date_folder, timestamp = handle_detection_result(
         annotated_frame,
-        # primary_defect['class'],
-        # primary_defect['confidence'],
-        # primary_defect['severity'],
-        # primary_defect['bbox'],
          True, True, "wood_defect",
         "",  # timestamp (auto-generate)
         len(valid_defects),  # total_defects
@@ -680,7 +561,6 @@ async def websocket_endpoint(websocket: WebSocket):
 # ===================== MAIN =====================
 if __name__ == "__main__":
     if "--api" in sys.argv:
-        from app_config import SOURCE_TYPE, VIDEO_SOURCE_PATH
         
         if SOURCE_TYPE == "image":
             source_info = f"IMAGE ({IMAGE_SOURCE_PATH})"
@@ -694,12 +574,59 @@ if __name__ == "__main__":
         uvicorn.run("predict:app", host="0.0.0.0", port=RUNNING_PORT, reload=False)
     else:
         # Standalone mode with OpenCV window
-        from app_config import SOURCE_TYPE, VIDEO_SOURCE_PATH
+        
         
         print("🚀 Running standalone mode (Press 'q' to quit, 's' to save)")
         
         if SOURCE_TYPE == "image":
-            # ... existing image code ...
+            # Image source mode
+            print(f"📷 Loading image from: {IMAGE_SOURCE_PATH}")
+            frame = cv2.imread(IMAGE_SOURCE_PATH)
+            if frame is None:
+                print(f"❌ Error: Cannot load image from {IMAGE_SOURCE_PATH}")
+                sys.exit(1)
+            
+            print("✅ Image loaded successfully")
+            print("📝 Detection will run on this single image")
+            
+            # Run detection on image
+            results = model(frame, conf=CONF_THRESHOLD, verbose=False)[0]
+            annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(frame, results)
+            
+            print(f"🔍 Found {len(defects_found)} defect(s)")
+            
+            # Show frames side by side
+            if frame.shape[1] > 800:
+                scale = 800 / frame.shape[1]
+                annotated_small = cv2.resize(annotated_frame, None, fx=scale, fy=scale)
+                cut_small = cv2.resize(cut_frame, None, fx=scale, fy=scale)
+            else:
+                annotated_small = annotated_frame
+                cut_small = cut_frame
+            
+            combined = np.hstack([annotated_small, cut_small])
+            cv2.imshow("Wood Defect Detection | Left: Annotated | Right: Cut", combined)
+            
+            print("💾 Press 's' to save, 'q' to quit")
+            
+            while True:
+                key = cv2.waitKey(1) & 0xFF
+                if key == ord("q"):
+                    break
+                elif key == ord("s") and len(defects_found) > 0:
+                    valid_defects = [d for d in defects_found if d['area'] >= DEFECT_MINIMUM_SIZE]
+                    if valid_defects:
+                        primary = max(valid_defects, key=lambda x: x['confidence'])
+                        _, ts = handle_detection_result(
+                            annotated_frame, 
+                             True, True, "wood_defect",
+                            "",  # timestamp
+                            len(valid_defects),  # total_defects
+                            valid_defects  # all_defects
+                        )
+                        print(f"✅ Saved: {ts}")
+            
+            cv2.destroyAllWindows()
             pass
         
         elif SOURCE_TYPE == "video":
