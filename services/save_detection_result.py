@@ -141,35 +141,57 @@ def save_individual_defects(original_frame, defects_list, results_dir, timestamp
     if len(defects_list) == 0:
         return defects_list
     
+    H, W = original_frame.shape[:2]
     updated_defects = []
     
     for idx, defect in enumerate(defects_list, start=1):
         bbox = defect['bbox']
         x1, y1, x2, y2 = bbox['x_min'], bbox['y_min'], bbox['x_max'], bbox['y_max']
+        label = defect['class']
         
-        # Add padding to crop (10% of bbox size)
-        pad_x = int((x2 - x1) * 0.1)
+        # Padding 10% secara vertikal
         pad_y = int((y2 - y1) * 0.1)
-        
-        # Clamp to image bounds
-        H, W = original_frame.shape[:2]
-        x1_crop = max(0, x1 - pad_x)
-        y1_crop = max(0, y1 - pad_y)
-        x2_crop = min(W, x2 + pad_x)
-        y2_crop = min(H, y2 + pad_y)
-        
-        # Crop defect region
+
+        # Tentukan apakah horizontal / vertical
+        is_horizontal = any(label.lower() == h.lower() for h in HORIZONTAL_DEFECT)
+        is_vertical   = any(label.lower() == v.lower() for v in VERTICAL_DEFECT)
+
+        # =============================
+        #   CROP MODE MIRIP DEFECT ONLY
+        # =============================
+        if is_horizontal:
+            # FULL WIDTH — height from bbox
+            x1_crop = 0
+            x2_crop = W
+            y1_crop = max(0, y1 - pad_y)
+            y2_crop = min(H, y2 + pad_y)
+
+        elif is_vertical:
+            # FULL HEIGHT — width from bbox
+            x1_crop = max(0, x1 - pad_y)
+            x2_crop = min(W, x2 + pad_y)
+            y1_crop = 0
+            y2_crop = H
+
+        else:
+            # Default: normal crop
+            pad_x = int((x2 - x1) * 0.1)
+            pad_y = int((y2 - y1) * 0.1)
+            x1_crop = max(0, x1 - pad_x)
+            y1_crop = max(0, y1 - pad_y)
+            x2_crop = min(W, x2 + pad_x)
+            y2_crop = min(H, y2 + pad_y)
+
+        # Perform crop
         defect_crop = original_frame[y1_crop:y2_crop, x1_crop:x2_crop]
-        
-        # Generate filename
+
+        # Save
         defect_class = defect['class'].lower().replace(' ', '_')
         defect_filename = f"{timestamp}_auto_defect_{idx}_{defect_class}.jpg"
         defect_path = os.path.join(results_dir, defect_filename)
-        
-        # Save cropped image
         cv2.imwrite(defect_path, defect_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
-        
-        # Update defect with individual image path
+
+        # Update metadata
         defect_copy = defect.copy()
         defect_copy['image_path'] = f"captures/results/{os.path.basename(results_dir)}/{defect_filename}"
         defect_copy['crop_coords'] = {
@@ -178,10 +200,11 @@ def save_individual_defects(original_frame, defects_list, results_dir, timestamp
             'x_max': x2_crop,
             'y_max': y2_crop
         }
-        
+
         updated_defects.append(defect_copy)
-    
+
     return updated_defects
+
 
 
 def create_defect_only_image(original_frame, defects_list):

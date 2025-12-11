@@ -22,5 +22,4 @@ httpx>=0.25.0
 apscheduler>=3.10.0
 
 
-# Kalo udah selesai 'pip install -r requirements.txt', jalanin : 'pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
-'
+# Kalo udah selesai 'pip install -r requirements.txt', jalanin : 'pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124 && shutdown'
