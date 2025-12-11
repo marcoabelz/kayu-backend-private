@@ -1,6 +1,5 @@
 import asyncio
 import datetime
-import glob
 import json
 import logging
 import os
@@ -11,7 +10,7 @@ import time
 import cv2
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -124,7 +123,7 @@ def detect_defects():
             print(f"Y1: {y1}")
             
             # Batas mulai detect, semakin kecil berati semakin ke atas
-            if (y1 > 1350):
+            if (y1 > 1350 and SOURCE_TYPE != 'image'):
                 print(f"BELOM SAVE")
                 continue
 
@@ -368,8 +367,6 @@ async def shutdown_event():
 
 
 
-
-
 @app.get("/api/video_feed")
 async def video_feed():
     """Stream video with defect detection boxes"""
@@ -383,82 +380,6 @@ async def video_feed():
             "Connection": "close"
         }
     )
-
-
-@app.get("/api/results_today")
-async def get_results_today():
-    """Get all wood defect detections for today"""
-    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    folder_path = os.path.join("captures", "results", date_folder)
-    if not os.path.exists(folder_path):
-        return []
-    
-    events = []
-    for meta_file in sorted(glob.glob(os.path.join(folder_path, "*.json")), reverse=True):
-        try:
-            with open(meta_file, "r") as f:
-                meta = json.load(f)
-                
-                # Add display fields for frontend
-                if "primary_defect" in meta:
-                    meta["title"] = f"{meta['primary_defect']} Detected"
-                    meta["description"] = f"{meta['primary_defect']} ({meta.get('severity', 'UNKNOWN')}) - {meta.get('total_defects', 1)} defect(s)"
-                
-                events.append(meta)
-        except Exception as e:
-            print(f"Error reading {meta_file}: {e}")
-    
-    return events
-
-
-@app.get("/api/stats_today")
-async def get_stats_today():
-    """Get defect statistics for today"""
-    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-    folder_path = os.path.join("captures", "results", date_folder)
-    
-    if not os.path.exists(folder_path):
-        return {
-            "total_inspections": 0,
-            "total_defects": 0,
-            "defect_counts": {},
-            "severity_counts": {}
-        }
-    
-    total_inspections = 0
-    total_defects = 0
-    defect_counts = {}
-    severity_counts = {"HIGH": 0, "MEDIUM": 0, "LOW": 0}
-    
-    for json_file in glob.glob(os.path.join(folder_path, "*.json")):
-        try:
-            with open(json_file, "r") as f:
-                data = json.load(f)
-                total_inspections += 1
-                
-                # Count by defect type
-                if "primary_defect" in data:
-                    defect = data["primary_defect"]
-                    defect_counts[defect] = defect_counts.get(defect, 0) + 1
-                
-                # Count by severity
-                if "severity" in data:
-                    sev = data["severity"]
-                    if sev in severity_counts:
-                        severity_counts[sev] += 1
-                
-                # Total defects
-                total_defects += data.get("total_defects", 1)
-                
-        except Exception as e:
-            print(f"Error reading {json_file}: {e}")
-    
-    return {
-        "total_inspections": total_inspections,
-        "total_defects": total_defects,
-        "defect_counts": defect_counts,
-        "severity_counts": severity_counts,
-    }
 
 
 @app.post("/api/set_truck")
@@ -586,17 +507,6 @@ async def manual_capture():
         "total_defects": 0,
         "webhook_sent": ENABLE_WEBHOOK
     })
-
-@app.websocket("/ws/results")
-async def websocket_endpoint(websocket: WebSocket):
-    """WebSocket endpoint for real-time updates"""
-    await websocket.accept()
-    clients.append(websocket)
-    try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        clients.remove(websocket)
 
 
 # ===================== MAIN =====================
