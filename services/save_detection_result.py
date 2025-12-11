@@ -133,6 +133,56 @@ def handle_detection_result(
 
     return date_folder, timestamp
 
+# Save image only covered in bounding box area
+# def save_individual_defects(original_frame, defects_list, results_dir, timestamp):
+#     """
+#     Save cropped image for each defect
+#     Returns updated defects_list with individual image paths
+#     """
+#     if len(defects_list) == 0:
+#         return defects_list
+    
+#     H, W = original_frame.shape[:2]
+#     updated_defects = []
+    
+#     for idx, defect in enumerate(defects_list, start=1):
+#         bbox = defect['bbox']
+#         x1, y1, x2, y2 = bbox['x_min'], bbox['y_min'], bbox['x_max'], bbox['y_max']
+
+#         # ➤ NEW: width full, height based on bbox (with padding)
+#         pad_y = int((y2 - y1) * 0.1)
+
+#         y1_crop = max(0, y1 - pad_y)
+#         y2_crop = min(H, y2 + pad_y)
+#         x1_crop = x1 - pad_x
+#         x2_crop = x2 + pad_x
+
+
+#         # Crop image horizontally full
+#         defect_crop = original_frame[y1_crop:y2_crop, x1_crop:x2_crop]
+
+#         # Save file
+#         defect_class = defect['class'].lower().replace(' ', '_')
+#         defect_filename = f"{timestamp}_auto_defect_{idx}_{defect_class}.jpg"
+#         defect_path = os.path.join(results_dir, defect_filename)
+        
+#         cv2.imwrite(defect_path, defect_crop, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+        
+#         # Update defect info
+#         defect_copy = defect.copy()
+#         defect_copy['image_path'] = f"captures/results/{os.path.basename(results_dir)}/{defect_filename}"
+#         defect_copy['crop_coords'] = {
+#             'x_min': x1_crop,
+#             'y_min': y1_crop,
+#             'x_max': x2_crop,
+#             'y_max': y2_crop
+#         }
+        
+#         updated_defects.append(defect_copy)
+
+#     return updated_defects
+
+
 def save_individual_defects(original_frame, defects_list, results_dir, timestamp):
     """
     Save cropped image for each defect
