@@ -24,9 +24,7 @@ from app_config import (BACKEND_API_VER, BACKEND_URL, CONF_THRESHOLD,
                         WEBHOOK_SECRET, camera, clients, current_truck_id,
                         event_queue, frame_queue, lock, main_loop, model,
                         result_queue)
-from helpers.tracking import (cleanup_old_tracks, is_same_object,
-                              last_frame_time, should_skip_duplicate,
-                              tracked_objects, update_last_saved_tracks)
+from helpers.tracking import last_frame_time
 from helpers.webhook import preview_webhook, send_webhook
 from services.bounding_box import draw_boxes_with_cuts
 from services.camera_source import capture_frames_from_camera, get_camera
@@ -47,282 +45,27 @@ logging.getLogger("ultralytics").setLevel(logging.WARNING)
 for folder in ["captures", os.path.join("captures", "results"), os.path.join("captures", "errors")]:
     os.makedirs(folder, exist_ok=True)
 
-# def detect_defects():
-#     """Enhanced detection with configurable save mode"""
-#     from app_config import SAVE_MODE
-    
-#     print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {SOURCE_TYPE.upper()})")
-#     print(f"🎯 Enhanced: NMS applied BEFORE drawing + payload")
-#     print(f"📁 Save Mode: {SAVE_MODE.upper()}")
-    
-#     frame_count = 0
-#     last_save_time = time.time()
-#     save_interval = 1.0
-#     last_cleanup_time = time.time()
-#     last_activity_check = time.time()
-    
-#     while True:
-#         if frame_queue.empty():
-#             time.sleep(0.001)
-#             current_time = time.time()
-#             if current_time - last_activity_check > 5.0:
-#                 time_since_last_frame = current_time - last_frame_time
-#                 if time_since_last_frame > 5.0:
-#                     print(f"⚠️  No frames for {time_since_last_frame:.1f}s")
-#                 last_activity_check = current_time
-#             continue
-        
-#         frame = frame_queue.get()
-#         if frame is None:
-#             print("🎬 Video ended")
-#             break
-        
-#         frame_count += 1
-#         current_time = time.time()
-#         last_activity_check = current_time
-        
-#         # YOLO tracking
-#         results = model.track(
-#             frame, 
-#             conf=CONF_THRESHOLD,
-#             persist=True,
-#             tracker="bytetrack.yaml",
-#             verbose=False
-#         )[0]
-        
-#         # Draw boxes with NMS applied
-#         annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(
-#             frame, results, 
-#             apply_nms=True,
-#             iou_threshold=0.8
-#         )
-        
-#         # ==========================================
-#         # 🔧 CONFIGURABLE SAVE LOGIC
-#         # ==========================================
-#         if SAVE_MODE == "defect_only":
-#             # Original behavior: only save when defects detected
-#             should_check_save = (
-#                 len(defects_found) > 0 and
-#                 (current_time - last_save_time) >= save_interval
-#             )
-#         else:  # SAVE_MODE == "all"
-#             # Save everything: both PASS and FAIL
-#             should_check_save = (current_time - last_save_time) >= save_interval
-        
-#         if should_check_save:
-#             # Filter by size
-#             valid_defects = [
-#                 d for d in defects_found 
-#                 if d['area'] >= DEFECT_MINIMUM_SIZE
-#             ]
-                    
-#         # Filter by size FIRST
-#         valid_defects = [
-#             d for d in defects_found 
-#             if d['area'] >= DEFECT_MINIMUM_SIZE
-#         ]
-
-#         # Check if there's ANY object detected (even if no defects)
-#         # results.boxes akan ada isinya kalo YOLO detect something
-#         has_objects = len(results.boxes) > 0  # ✅ Ada object terdetect
-
-#         # Determine status
-#         status = "FAIL" if len(valid_defects) > 0 else "PASS"
-
-#         # Check if we should save based on mode
-#         should_save = False
-#         if SAVE_MODE == "defect_only":
-#             # Only save FAIL cases
-#             should_save = (status == "FAIL" and (current_time - last_save_time) >= save_interval)
-#         else:  # SAVE_MODE == "all"
-#             # Save PASS/FAIL, but ONLY when there's objects detected
-#             should_save = (
-#                 has_objects and  # ✅ Hanya save kalo ada object
-#                 (current_time - last_save_time) >= save_interval
-#             )
-
-#         if should_save:
-            
-#             # ==========================================
-#             # Handle based on status
-#             # ==========================================
-#             if status == "FAIL":
-#             # Extract track_ids for defects
-#                 track_ids = [d.get('track_id') for d in valid_defects if 'track_id' in d]
-#                 track_ids = [tid for tid in track_ids if tid is not None]
-                
-#                 # Duplicate check for defects
-#                 should_skip, skip_reason = should_skip_duplicate(
-#                     track_ids,
-#                     current_time,
-#                     cooldown=3.0,
-#                 )
-                
-#                 if should_skip:
-#                     if frame_count % 30 == 0:
-#                         print(f"⏭️  SKIP: {skip_reason}")
-                    
-#                     for tid in track_ids:
-#                         if tid in tracked_objects:
-#                             tracked_objects[tid]["last_seen"] = current_time
-                    
-#                     last_save_time = current_time
-#                     continue
-                
-#                 # SAVE FAIL
-#                 print(f"💾 SAVE: {len(valid_defects)} defect(s), tracks: {track_ids}, status: FAIL")
-                
-#                 # Get original frame (without annotations)
-#                 original_frame = frame.copy()
-                
-#                 # ==========================================
-#                 # 🔧 STEP 1: Prepare timestamp & paths FIRST
-#                 # ==========================================
-#                 date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-#                 timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
-#                 results_dir = os.path.join("captures", "results", date_folder)
-#                 os.makedirs(results_dir, exist_ok=True)
-#                 main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                
-#                 # ==========================================
-#                 # 🔧 STEP 2: Save additional images BEFORE handle_detection_result
-#                 # ==========================================
-                
-#                 # 1. Save cut frame
-#                 cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
-#                 cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                
-#                 # 2. Save defect-only image
-#                 defect_only_frame = create_defect_only_image(original_frame, valid_defects)
-#                 defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
-#                 cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                
-#                 # 3. Save individual defect crops (NOW results_dir and timestamp exist!)
-#                 valid_defects = save_individual_defects(
-#                     original_frame, 
-#                     valid_defects, 
-#                     results_dir, 
-#                     timestamp
-#                 )
-                
-#                 print(f"VALID DEFECTS AFTER CROP: {[d.get('image_path') for d in valid_defects]}")
-                
-#                 # ==========================================
-#                 # 🔧 STEP 3: Save main image & JSON with complete defects
-#                 # ==========================================
-#                 handle_detection_result(
-#                     annotated_frame,
-#                     False, True, "wood_defect",
-#                     timestamp,  # Pass existing timestamp
-#                     len(valid_defects), 
-#                     valid_defects  # Already has image_path filled
-#                 )
-                
-#                 # Update tracking
-#                 for defect in valid_defects:
-#                     if 'track_id' in defect and defect['track_id'] is not None:
-#                         tid = defect['track_id']
-#                         bbox = defect['bbox']
-#                         current_bbox = (
-#                             bbox['x_min'], bbox['y_min'],
-#                             bbox['x_max'], bbox['y_max']
-#                         )
-#                         is_same_object(tid, current_bbox, current_time)
-                
-#                 update_last_saved_tracks(track_ids, current_time)
-                
-#                 # ==========================================
-#                 # Webhook with updated defect info
-#                 # ==========================================
-#                 if main_loop and ENABLE_WEBHOOK:
-#                     webhook_payload = {
-#                         "timestamp": datetime.datetime.now().isoformat(),
-#                         "image_path": main_image_path,
-#                         "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
-#                         "image_defect_only_path": f"captures/results/{date_folder}/{timestamp}_auto_defect_only.jpg",
-#                         "total_defects": len(valid_defects),
-#                         "all_defects": valid_defects,
-#                         "status": "FAIL",
-#                         "capture_type": "auto",
-#                         "truck_id": current_truck_id,
-#                         "track_ids": track_ids
-#                     }
-                    
-#                     if WEBHOOK_PREVIEW_MODE:
-#                         preview_webhook(webhook_payload)
-                    
-#                     print(f"📡 Webhook: {len(valid_defects)} defects")
-#                     asyncio.run_coroutine_threadsafe(
-#                         send_webhook(webhook_payload),
-#                         main_loop
-#                     )
-            
-#             else:  # status == "PASS"
-#                 # SAVE PASS (only when SAVE_MODE == "all")
-#                 print(f"💾 SAVE: No defects, status: PASS")
-                
-#                 date_folder, timestamp = handle_detection_result(
-#                     annotated_frame,
-#                     False, True, "wood_pass",  # Different category
-#                     "", 0, []  # No defects
-#                 )
-                
-#                 # Update paths
-#                 main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                
-#                 # Webhook for PASS
-#                 if main_loop and ENABLE_WEBHOOK:
-#                     webhook_payload = {
-#                         "timestamp": datetime.datetime.now().isoformat(),
-#                         "image_path": main_image_path,
-#                         "image_cut_path": None,  # No cut frame for PASS
-#                         "total_defects": 0,
-#                         "all_defects": [],
-#                         "status": "PASS",
-#                         "capture_type": "auto",
-#                         "truck_id": current_truck_id,
-#                         "track_ids": []
-#                     }
-                    
-#                     if WEBHOOK_PREVIEW_MODE:
-#                         preview_webhook(webhook_payload)
-                    
-#                     print(f"📡 Webhook: PASS status")
-#                     asyncio.run_coroutine_threadsafe(
-#                         send_webhook(webhook_payload),
-#                         main_loop
-#                     )
-            
-#             last_save_time = current_time
-        
-#         # Cleanup
-#         if current_time - last_cleanup_time > 10.0:
-#             cleanup_old_tracks(current_time)
-#             last_cleanup_time = current_time
-        
-#         # Stream - annotated_frame already NMS-filtered
-#         _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-#         if result_queue.full():
-#             try:
-#                 result_queue.get_nowait()
-#             except:
-#                 pass
-#         result_queue.put(buffer.tobytes())
-
 def detect_defects():
-    """Enhanced detection with configurable save mode"""
-    from app_config import SAVE_MODE
+    """Enhanced detection with unified duplicate prevention"""
+    from app_config import SAVE_MODE, SOURCE_TYPE
+    from helpers.duplicate_detector import get_detector
     
     print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {SOURCE_TYPE.upper()})")
-    print(f"🎯 Enhanced: NMS applied BEFORE drawing + payload")
+    print(f"🎯 Unified duplicate detection enabled")
     print(f"📁 Save Mode: {SAVE_MODE.upper()}")
+    
+    # Get duplicate detector
+    detector = get_detector()
     
     frame_count = 0
     last_save_time = time.time()
     save_interval = 1.0
-    last_cleanup_time = time.time()
+    # last_cleanup_time = time.time()
     last_activity_check = time.time()
+    
+    # 🔥 Enable tracking for VIDEO and CAMERA
+    use_tracking = SOURCE_TYPE in ["video", "camera"]
+    print(f"🎯 YOLO Tracking: {'ENABLED' if use_tracking else 'DISABLED'}")
     
     while True:
         if frame_queue.empty():
@@ -344,14 +87,21 @@ def detect_defects():
         current_time = time.time()
         last_activity_check = current_time
         
-        # YOLO tracking
-        results = model.track(
-            frame, 
-            conf=CONF_THRESHOLD,
-            persist=True,
-            tracker="bytetrack.yaml",
-            verbose=False
-        )[0]
+        # 🔥 YOLO with/without tracking
+        if use_tracking:
+            results = model.track(
+                frame, 
+                conf=CONF_THRESHOLD,
+                persist=True,
+                # tracker="bytetrack.yaml",
+                verbose=False
+            )[0]
+        else:
+            results = model.predict(
+                frame, 
+                conf=CONF_THRESHOLD,
+                verbose=False
+            )[0]
         
         # Draw boxes with NMS applied
         annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(
@@ -360,199 +110,187 @@ def detect_defects():
             iou_threshold=0.8
         )
         
-        # ==========================================
-        # 🔧 FILTER & DECIDE SAVE LOGIC
-        # ==========================================
-        # Filter by size FIRST
+        # Filter by size
         valid_defects = [
             d for d in defects_found 
             if d['area'] >= DEFECT_MINIMUM_SIZE
         ]
 
         # Check if there's ANY object detected
-        has_objects = len(results.boxes) > 0
-
-        # Determine status
-        status = "FAIL" if len(valid_defects) > 0 else "PASS"
-
-        # Check if we should save based on mode
-        should_save = False
-        if SAVE_MODE == "defect_only":
-            # Only save FAIL cases
-            should_save = (status == "FAIL" and (current_time - last_save_time) >= save_interval)
-        else:  # SAVE_MODE == "all"
-            # Save PASS/FAIL, but ONLY when there's objects detected
-            should_save = (
-                has_objects and
-                (current_time - last_save_time) >= save_interval
-            )
-        
-        # ==========================================
-        # SAVE LOGIC
-        # ==========================================
-        if should_save:
+        has_objects = len(results.boxes) > 0 # type: ignore
+        for box in results.boxes:  # type: ignore
+            x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+            print(f"   Detected object at ({x1:.1f}, {y1:.1f}) - ({x2:.1f}, {y2:.1f})")
+            print(f"Y1: {y1}")
             
-            if status == "FAIL":
-                # Extract track_ids for defects
-                track_ids = [d.get('track_id') for d in valid_defects if 'track_id' in d]
-                track_ids = [tid for tid in track_ids if tid is not None]
-                
-                # Duplicate check for defects
-                should_skip, skip_reason = should_skip_duplicate(
-                    track_ids,
+            # Batas mulai detect, semakin kecil berati semakin ke atas
+            if (y1 > 1350):
+                print(f"BELOM SAVE")
+                continue
+
+
+            # Determine status
+            status = "FAIL" if len(valid_defects) > 0 else "PASS"
+
+            # Check if we should save based on mode
+            should_save = False
+            if SAVE_MODE == "defect_only":
+                should_save = (status == "FAIL" and (current_time - last_save_time) >= save_interval)
+            else:  # SAVE_MODE == "all"
+                should_save = (
+                    has_objects and
+                    (current_time - last_save_time) >= save_interval
+                )
+            
+            # ==========================================
+            # 🔥 UNIFIED DUPLICATE CHECK
+            # ==========================================
+            if should_save and status == "FAIL":
+                # Check for duplicates using unified detector
+                should_skip, skip_reason = detector.should_skip(
+                    valid_defects,
                     current_time,
-                    cooldown=3.0,
+                    SOURCE_TYPE
                 )
                 
                 if should_skip:
                     if frame_count % 30 == 0:
                         print(f"⏭️  SKIP: {skip_reason}")
+                        stats = detector.get_stats()
+                        print(f"   Stats: {stats}")
                     
-                    for tid in track_ids:
-                        if tid in tracked_objects:
-                            tracked_objects[tid]["last_seen"] = current_time
-                    
+                    # Update last_save_time to prevent immediate retry
                     last_save_time = current_time
+                    
+                    # Update stream
+                    _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+                    if result_queue.full():
+                        try:
+                            result_queue.get_nowait()
+                        except:
+                            pass
+                    result_queue.put(buffer.tobytes())
+                    
                     continue
-                
-                # SAVE FAIL
-                print(f"💾 SAVE: {len(valid_defects)} defect(s), tracks: {track_ids}, status: FAIL")
-                
-                # Get original frame (without annotations)
-                original_frame = frame.copy()
-                
-                # Prepare timestamp & paths
-                date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-                timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
-                results_dir = os.path.join("captures", "results", date_folder)
-                os.makedirs(results_dir, exist_ok=True)
-                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                
-                # Save cut frame
-                cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
-                cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                
-                # Save defect-only image
-                defect_only_frame = create_defect_only_image(original_frame, valid_defects)
-                defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
-                cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                
-                # Save individual defect crops
-                valid_defects = save_individual_defects(
-                    original_frame, 
-                    valid_defects, 
-                    results_dir, 
-                    timestamp
-                )
-                
-                # Save main image & JSON
-                handle_detection_result(
-                    annotated_frame,
-                    False, True, "wood_defect",
-                    timestamp,
-                    len(valid_defects), 
-                    valid_defects
-                )
-                
-                # Update tracking
-                for defect in valid_defects:
-                    if 'track_id' in defect and defect['track_id'] is not None:
-                        tid = defect['track_id']
-                        bbox = defect['bbox']
-                        current_bbox = (
-                            bbox['x_min'], bbox['y_min'],
-                            bbox['x_max'], bbox['y_max']
-                        )
-                        is_same_object(tid, current_bbox, current_time)
-                
-                update_last_saved_tracks(track_ids, current_time)
-                
-                # ==========================================
-                # 🔧 WEBHOOK WITH DEBUG
-                # ==========================================
-                if main_loop and ENABLE_WEBHOOK:
-                    print(f"🔍 Preparing webhook (auto FAIL)...")
-                    webhook_payload = {
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "image_path": main_image_path,
-                        "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
-                        "total_defects": len(valid_defects),
-                        "all_defects": valid_defects,
-                        "status": "FAIL",
-                        "capture_type": "auto",
-                        "truck_id": current_truck_id,
-                    }
-                    
-                    if WEBHOOK_PREVIEW_MODE:
-                        preview_webhook(webhook_payload)
-                    
-                    print(f"📡 Sending webhook: {len(valid_defects)} defects")
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            send_webhook(webhook_payload),
-                            main_loop
-                        )
-                        print(f"✅ Webhook queued successfully")
-                    except Exception as e:
-                        print(f"❌ Failed to queue webhook: {e}")
-                else:
-                    print(f"⚠️ Webhook NOT sent - main_loop={main_loop}, ENABLE_WEBHOOK={ENABLE_WEBHOOK}")
             
-            else:  # status == "PASS"
-                print(f"💾 SAVE: No defects, status: PASS")
+            # ==========================================
+            # SAVE LOGIC
+            # ==========================================
+            if should_save:
                 
-                date_folder, timestamp = handle_detection_result(
-                    annotated_frame,
-                    False, True, "wood_pass",
-                    "", 0, []
-                )
-                
-                main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                
-                # Webhook for PASS
-                if main_loop and ENABLE_WEBHOOK:
-                    print(f"🔍 Preparing webhook (auto PASS)...")
-                    webhook_payload = {
-                        "timestamp": datetime.datetime.now().isoformat(),
-                        "image_path": main_image_path,
-                        "image_cut_path": None,
-                        "total_defects": 0,
-                        "all_defects": [],
-                        "status": "PASS",
-                        "capture_type": "auto",
-                        "truck_id": current_truck_id,
-                    }
+                if status == "FAIL":
+                    # Extract track info for logging
+                    track_ids = [d.get('track_id') for d in valid_defects if 'track_id' in d]
+                    track_ids_str = str([tid for tid in track_ids if tid is not None])
                     
-                    if WEBHOOK_PREVIEW_MODE:
-                        preview_webhook(webhook_payload)
+                    print(f"💾 SAVE FAIL: {len(valid_defects)} defect(s), tracks: {track_ids_str}")
                     
-                    print(f"📡 Sending webhook: PASS status")
-                    try:
-                        asyncio.run_coroutine_threadsafe(
-                            send_webhook(webhook_payload),
-                            main_loop
-                        )
-                        print(f"✅ Webhook queued successfully")
-                    except Exception as e:
-                        print(f"❌ Failed to queue webhook: {e}")
-                else:
-                    print(f"⚠️ Webhook NOT sent - main_loop={main_loop}, ENABLE_WEBHOOK={ENABLE_WEBHOOK}")
+                    # Get original frame (without annotations)
+                    original_frame = frame.copy()
+                    
+                    # Prepare timestamp & paths
+                    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+                    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+                    results_dir = os.path.join("captures", "results", date_folder)
+                    os.makedirs(results_dir, exist_ok=True)
+                    main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                    
+                    # Save cut frame
+                    cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
+                    cv2.imwrite(cut_path, cut_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    
+                    # Save defect-only image
+                    defect_only_frame = create_defect_only_image(original_frame, valid_defects)
+                    defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
+                    cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                    
+                    # Save individual defect crops
+                    valid_defects = save_individual_defects(
+                        original_frame, 
+                        valid_defects, 
+                        results_dir, 
+                        timestamp
+                    )
+                    
+                    # Save main image & JSON
+                    handle_detection_result(
+                        annotated_frame,
+                        False, True, "wood_defect",
+                        timestamp,
+                        len(valid_defects), 
+                        valid_defects
+                    )
+                    
+                    # Webhook
+                    if main_loop and ENABLE_WEBHOOK:
+                        webhook_payload = {
+                            "timestamp": datetime.datetime.now().isoformat(),
+                            "image_path": main_image_path,
+                            "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
+                            "total_defects": len(valid_defects),
+                            "all_defects": valid_defects,
+                            "status": "FAIL",
+                            "capture_type": "auto",
+                            "truck_id": current_truck_id,
+                        }
+                        
+                        if WEBHOOK_PREVIEW_MODE:
+                            preview_webhook(webhook_payload)
+                        
+                        try:
+                            asyncio.run_coroutine_threadsafe(
+                                send_webhook(webhook_payload),
+                                main_loop
+                            )
+                            print(f"✅ Webhook sent")
+                        except Exception as e:
+                            print(f"❌ Webhook error: {e}")
+                
+                else:  # status == "PASS"
+                    print(f"💾 SAVE PASS")
+                    
+                    date_folder, timestamp = handle_detection_result(
+                        annotated_frame,
+                        False, True, "wood_pass",
+                        "", 0, []
+                    )
+                    
+                    main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+                    
+                    # Webhook for PASS
+                    if main_loop and ENABLE_WEBHOOK:
+                        webhook_payload = {
+                            "timestamp": datetime.datetime.now().isoformat(),
+                            "image_path": main_image_path,
+                            "image_cut_path": None,
+                            "total_defects": 0,
+                            "all_defects": [],
+                            "status": "PASS",
+                            "capture_type": "auto",
+                            "truck_id": current_truck_id,
+                        }
+                        
+                        if WEBHOOK_PREVIEW_MODE:
+                            preview_webhook(webhook_payload)
+                        
+                        try:
+                            asyncio.run_coroutine_threadsafe(
+                                send_webhook(webhook_payload),
+                                main_loop
+                            )
+                        except Exception as e:
+                            print(f"❌ Webhook error: {e}")
+                
+                last_save_time = current_time
             
-            last_save_time = current_time
-        
-        # Cleanup
-        if current_time - last_cleanup_time > 10.0:
-            cleanup_old_tracks(current_time)
-            last_cleanup_time = current_time
-        
-        # Stream
-        _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-        if result_queue.full():
-            try:
-                result_queue.get_nowait()
-            except:
-                pass
-        result_queue.put(buffer.tobytes())
+            # Stream
+            _, buffer = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
+            if result_queue.full():
+                try:
+                    result_queue.get_nowait()
+                except:
+                    pass
+            result_queue.put(buffer.tobytes())
 
 def generate_frames():
     """Generate frames for video streaming"""
@@ -789,17 +527,6 @@ async def manual_capture():
         json.dump(meta, f, indent=2)
     
     print(f"✅ Saved: {main_image_path}")
-    
-    # ==========================================
-    # 🔧 SEND WEBHOOK - DIRECT CALL (NO ASYNC)
-    # ==========================================
-    print("\n" + "="*50)
-    print("🔍 MANUAL WEBHOOK DEBUG")
-    print("="*50)
-    print(f"ENABLE_WEBHOOK: {ENABLE_WEBHOOK}")
-    print(f"BACKEND_URL: {BACKEND_URL}")
-    print(f"current_truck_id: {current_truck_id}")
-    print("="*50 + "\n")
     
     if ENABLE_WEBHOOK:
         webhook_payload = {
