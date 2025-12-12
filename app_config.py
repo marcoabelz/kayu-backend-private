@@ -111,7 +111,9 @@ DETECTION_ZONE_CHECK_MODE = os.getenv("DETECTION_ZONE_CHECK_MODE", "top_edge")
 
 # Vertical zone (0.0 - 1.0) 
 DETECTION_ZONE_Y_START = float(os.getenv("DETECTION_ZONE_Y_START", "0.0"))  # 0% dari atas (full height)
-DETECTION_ZONE_Y_END = float(os.getenv("DETECTION_ZONE_Y_END", "1.0"))      # 100% dari atas
+DETECTION_ZONE_Y_END = float(os.getenv("DETECTION_ZONE_Y_END", "1.0"))  
+DETECTION_ZONE_START_Y = int(os.getenv("DETECTION_ZONE_START_Y", "1350"))
+DETECTION_ZONE_END_Y = int(os.getenv("DETECTION_ZONE_END_Y", "200"))    # 100% dari atas
 
 # Visualization
 SHOW_DETECTION_ZONE = os.getenv("SHOW_DETECTION_ZONE", "true").lower() == "true"
