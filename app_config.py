@@ -58,8 +58,8 @@ IMAGE_SOURCE_SAVE_ONCE = os.getenv("IMAGE_SOURCE_SAVE_ONCE", "true").lower() == 
 # VISUALIZATION CONFIG
 # =====================================================
 BORDER_THICKNESS = int(os.getenv("BORDER_THICKNESS", "3"))
-FONT_SCALE = float(os.getenv("FONT_SCALE", "1"))
-FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "2"))
+FONT_SCALE = float(os.getenv("FONT_SCALE", "10.0"))
+FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "10"))
 
 # =====================================================
 # CAMERA CONFIG

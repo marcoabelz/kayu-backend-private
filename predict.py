@@ -21,7 +21,7 @@ from app_config import (BACKEND_API_VER, BACKEND_URL, CONF_THRESHOLD,
                         DETECTION_ZONE_START_Y, ENABLE_WEBHOOK, FRONTEND_URL,
                         IMAGE_SOURCE_PATH, RUNNING_PORT, SAVE_MODE,
                         SOURCE_TYPE, VIDEO_SOURCE_PATH, WEBHOOK_PREVIEW_MODE,
-                        WEBHOOK_SECRET, camera, clients, current_truck_id,
+                        WEBHOOK_SECRET, FONT_SCALE, FONT_THICKNESS, camera, clients, current_truck_id,
                         detect_queue, event_queue, frame_queue, lock,
                         main_loop, model, result_queue)
 from helpers.duplicate_detector import get_detector
@@ -357,25 +357,30 @@ def redraw_boxes_for_defects(frame, defects_list):
         cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), color, 3)
         
         # Prepare label text
-        if track_id is not None:
-            label_text = f"ID:{track_id} {label} {conf:.2f}"
-        else:
-            label_text = f"{label} {conf:.2f}"
+        #TESTING, CONFIDENCE ON
+        # if track_id is not None:
+        #     label_text = f"ID:{track_id} {label} {conf:.2f}"
+        # else:
+        #     label_text = f"{label} {conf:.2f}"
+
+
+        label_text = f"{label}"
         
         # Draw label background
-        (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
-        cv2.rectangle(annotated_frame, (x1, y1 - th - 10), (x1 + tw + 10, y1), color, -1)
+        # (tw, th), _ = cv2.getTextSize(label_text, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        # cv2.rectangle(annotated_frame, (x1, y1 - th - 10), (x1 + tw + 10, y1), color, -1)
         
         # Draw label text
         cv2.putText(
             annotated_frame,
             label_text,
-            (x1 + 5, y1 - 5),
+            (x1, y1 - 25),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
-            (255, 255, 255),
-            2
+            FONT_SCALE,
+            color,
+            FONT_THICKNESS
         )
+
     
     return annotated_frame
 
