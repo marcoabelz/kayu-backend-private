@@ -17,12 +17,13 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app_config import (BACKEND_API_VER, BACKEND_URL, CONF_THRESHOLD,
-                        DEFECT_MINIMUM_SIZE, ENABLE_WEBHOOK, FRONTEND_URL,
+                        DEFECT_MINIMUM_SIZE, DETECTION_ZONE_END_Y,
+                        DETECTION_ZONE_START_Y, ENABLE_WEBHOOK, FRONTEND_URL,
                         IMAGE_SOURCE_PATH, RUNNING_PORT, SAVE_MODE,
                         SOURCE_TYPE, VIDEO_SOURCE_PATH, WEBHOOK_PREVIEW_MODE,
                         WEBHOOK_SECRET, camera, clients, current_truck_id,
-                        event_queue, frame_queue, lock, main_loop, model,
-                        result_queue)
+                        detect_queue, event_queue, frame_queue, lock,
+                        main_loop, model, result_queue)
 from helpers.duplicate_detector import get_detector
 from helpers.fps_counter import draw_fps_on_frame
 from helpers.tracking import last_frame_time
@@ -379,72 +380,46 @@ def redraw_boxes_for_defects(frame, defects_list):
     return annotated_frame
 
 
-def detect_defects():
-    """Enhanced detection with zone filter + redraw for clean output"""
-    
-    print(f"🚀 WOOD DEFECT DETECTION STARTED (Source: {SOURCE_TYPE.upper()})")
-    print(f"🎯 Unified duplicate detection enabled")
-    print(f"📁 Save Mode: {SAVE_MODE.upper()}")
-    
-    # Get duplicate detector
-    detector = get_detector()
-    
-    frame_count = 0
-    last_save_time = time.time()
-    save_interval = 1.0
-    last_activity_check = time.time()
-    
-    # FPS Counter Variables
-    fps_start_time = time.time()
-    fps_frame_count = 0
-    current_fps = 0.0
-    fps_update_interval = 1.0
-    last_fps_print = time.time()
+# ==========================================
+# 🔥 OPTIMIZED MULTI-THREADED DETECTION PIPELINE
+# ==========================================
+# Thread 1: YOLO Inference (heavy) → detect_queue
+# Thread 2: Drawing & Zone Filter (medium) → result_queue  
+# Thread 3: Streaming (light) → HTTP response
+
+def yolo_inference_thread():
+    """
+    Thread 1: YOLO inference only (heavy computation)
+    Input: frame_queue
+    Output: detect_queue
+    """
+    print("🚀 YOLO Inference Thread Started")
     
     # DETECTION ZONE CONFIG
-    DETECTION_ZONE_START_Y = 1350  # Entry line
-    DETECTION_ZONE_END_Y = 300     # Exit line
-    
-    print(f"📏 Detection Zone: {DETECTION_ZONE_END_Y} <= y1 <= {DETECTION_ZONE_START_Y}")
+    DETECTION_ZONE_START_Y = 1350
+    DETECTION_ZONE_END_Y = 300
     
     # Enable tracking
     use_tracking = SOURCE_TYPE in ["video", "camera"]
-    print(f"🎯 YOLO Tracking: {'ENABLED' if use_tracking else 'DISABLED'}")
+    
+    frame_count = 0
     
     while True:
         if frame_queue.empty():
             time.sleep(0.001)
-            current_time = time.time()
-            if current_time - last_activity_check > 5.0:
-                time_since_last_frame = current_time - last_frame_time
-                if time_since_last_frame > 5.0:
-                    print(f"⚠️  No frames for {time_since_last_frame:.1f}s")
-                last_activity_check = current_time
             continue
         
-        frame = frame_queue.get()
+        try:
+            frame = frame_queue.get(timeout=0.1)
+        except:
+            continue
+        
         if frame is None:
-            print("🎬 Video ended")
             break
         
         frame_count += 1
-        fps_frame_count += 1
-        current_time = time.time()
-        last_activity_check = current_time
         
-        # Calculate FPS
-        fps_elapsed = current_time - fps_start_time
-        if fps_elapsed >= fps_update_interval:
-            current_fps = fps_frame_count / fps_elapsed
-            
-            if current_time - last_fps_print >= 1.0:
-                print(f"⚡ FPS: {current_fps:.2f} | Frame: {frame_count}")
-                last_fps_print = current_time
-            
-            fps_start_time = current_time
-            fps_frame_count = 0
-        
-        # YOLO with/without tracking
+        # 🔥 YOLO Inference (FAST - no drawing)
         if use_tracking:
             results = model.track(
                 frame, 
@@ -459,7 +434,105 @@ def detect_defects():
                 verbose=False
             )[0]
         
-        # Draw boxes with NMS (this draws ALL boxes)
+        # Quick zone check
+        has_valid_objects = False
+        if len(results.boxes) > 0: # type: ignore
+            for box in results.boxes: # type: ignore
+                x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+                
+                if SOURCE_TYPE != 'image':
+                    if y1 > DETECTION_ZONE_START_Y or y1 < DETECTION_ZONE_END_Y:
+                        continue
+                
+                has_valid_objects = True
+                break
+        
+        # Put to detect_queue (only if valid)
+        if detect_queue.full():
+            try:
+                detect_queue.get_nowait()  # Drop old
+            except:
+                pass
+        
+        detect_queue.put({
+            'frame': frame,
+            'results': results,
+            'frame_count': frame_count,
+            'timestamp': time.time(),
+            'has_valid': has_valid_objects
+        })
+
+
+def detection_processing_thread():
+    """
+    Thread 2: Process detections, apply zone filter, draw boxes
+    Input: detect_queue
+    Output: result_queue + save logic
+    """
+    print("🎨 Detection Processing Thread Started")
+    
+    from helpers.duplicate_detector import get_detector
+
+    # Get detector
+    detector = get_detector()
+    
+    last_save_time = time.time()
+    save_interval = 1.0
+    
+    # FPS Counter
+    fps_start_time = time.time()
+    fps_frame_count = 0
+    current_fps = 0.0
+    last_fps_print = time.time()
+    
+    # Detection zone
+    DETECTION_ZONE_START_Y = 1350
+    DETECTION_ZONE_END_Y = 300
+    
+    while True:
+        if detect_queue.empty():
+            time.sleep(0.001)
+            continue
+        
+        try:
+            detection_data = detect_queue.get(timeout=0.1)
+        except:
+            continue
+        
+        frame = detection_data['frame']
+        results = detection_data['results']
+        frame_count = detection_data['frame_count']
+        current_time = detection_data['timestamp']
+        
+        # Calculate FPS
+        fps_frame_count += 1
+        fps_elapsed = current_time - fps_start_time
+        if fps_elapsed >= 1.0:
+            current_fps = fps_frame_count / fps_elapsed
+            
+            if current_time - last_fps_print >= 1.0:
+                print(f"⚡ FPS: {current_fps:.2f} | Frame: {frame_count}")
+                last_fps_print = current_time
+            
+            fps_start_time = current_time
+            fps_frame_count = 0
+        
+        # 🔥 Fast path: No valid objects → Skip heavy processing
+        if not detection_data['has_valid']:
+            # Draw FPS only
+            stream_frame = draw_fps_on_frame(frame.copy(), current_fps)
+            
+            _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+            
+            if result_queue.full():
+                try:
+                    result_queue.get_nowait()
+                except:
+                    pass
+            result_queue.put(buffer.tobytes())
+            continue
+        
+        # Draw boxes with NMS
         annotated_frame, cut_frame, defects_found = draw_boxes_with_cuts(
             frame, results, 
             apply_nms=True,
@@ -471,200 +544,178 @@ def detect_defects():
             d for d in defects_found 
             if d['area'] >= DEFECT_MINIMUM_SIZE
         ]
-
-        has_objects = len(results.boxes) > 0 # type: ignore
         
-        # Your loop logic for trigger
-        for box in results.boxes:  # type: ignore
-            x1, y1, x2, y2 = box.xyxy[0].cpu().numpy()
+        # Filter by zone
+        defects_in_zone = []
+        for defect in valid_defects:
+            defect_y = defect['bbox']['y_min']
             
-            # Zone checks
-            if (y1 > DETECTION_ZONE_START_Y and SOURCE_TYPE != 'image'):
-                continue
+            if SOURCE_TYPE == 'image':
+                defects_in_zone.append(defect)
+            elif DETECTION_ZONE_END_Y <= defect_y <= DETECTION_ZONE_START_Y:
+                defects_in_zone.append(defect)
+        
+        status = "FAIL" if len(defects_in_zone) > 0 else "PASS"
+        
+        # Check save
+        should_save = False
+        if SAVE_MODE == "defect_only":
+            should_save = (status == "FAIL" and (current_time - last_save_time) >= save_interval)
+        else:
+            should_save = (len(results.boxes) > 0 and (current_time - last_save_time) >= save_interval)
+        
+        # Duplicate check
+        if should_save and status == "FAIL":
+            should_skip, skip_reason = detector.should_skip(
+                defects_in_zone,
+                current_time,
+                SOURCE_TYPE
+            )
             
-            if (y1 < DETECTION_ZONE_END_Y and SOURCE_TYPE != 'image'):
-                continue
-            
-            # ==========================================
-            # FILTER valid_defects BY ZONE
-            # ==========================================
-            defects_in_zone = []
-            
-            for defect in valid_defects:
-                defect_y = defect['bbox']['y_min']
-                
-                if SOURCE_TYPE == 'image':
-                    defects_in_zone.append(defect)
-                elif DETECTION_ZONE_END_Y <= defect_y <= DETECTION_ZONE_START_Y:
-                    defects_in_zone.append(defect)
-                else:
-                    if frame_count % 60 == 0:
-                        track_id = defect.get('track_id', 'N/A')
-                        print(f"   🚫 Skip defect track {track_id}: y={defect_y:.1f}")
-            
-            if len(valid_defects) > len(defects_in_zone) and frame_count % 60 == 0:
-                print(f"📊 Zone Filter: {len(defects_in_zone)} IN / {len(valid_defects) - len(defects_in_zone)} OUT")
-
-            status = "FAIL" if len(defects_in_zone) > 0 else "PASS"
-
-            should_save = False
-            if SAVE_MODE == "defect_only":
-                should_save = (status == "FAIL" and (current_time - last_save_time) >= save_interval)
-            else:
-                should_save = (
-                    has_objects and
-                    (current_time - last_save_time) >= save_interval
-                )
-            
-            # DUPLICATE CHECK
-            if should_save and status == "FAIL":
-                should_skip, skip_reason = detector.should_skip(
-                    defects_in_zone,
-                    current_time,
-                    SOURCE_TYPE
-                )
-                
-                if should_skip:
-                    last_save_time = current_time
-                    
-                    # 🔥 Redraw with IN-ZONE only for stream
-                    stream_frame = redraw_boxes_for_defects(frame.copy(), defects_in_zone)
-                    stream_frame = draw_fps_on_frame(stream_frame, current_fps)
-                    
-                    _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-                    if result_queue.full():
-                        try:
-                            result_queue.get_nowait()
-                        except:
-                            pass
-                    result_queue.put(buffer.tobytes())
-                    
-                    continue
-            
-            # ==========================================
-            # SAVE LOGIC
-            # ==========================================
-            if should_save:
-                
-                if status == "FAIL":
-                    track_ids = [d.get('track_id') for d in defects_in_zone if 'track_id' in d]
-                    track_ids_str = str([tid for tid in track_ids if tid is not None])
-                    
-                    print(f"💾 SAVE FAIL: {len(defects_in_zone)} defect(s) IN ZONE, tracks: {track_ids_str} | FPS: {current_fps:.2f}")
-                    
-                    # Get original frame
-                    original_frame = frame.copy()
-                    
-                    # 🔥 RE-DRAW annotated frame with IN-ZONE defects only
-                    annotated_frame_clean = redraw_boxes_for_defects(original_frame, defects_in_zone)
-                    
-                    # Prepare paths
-                    date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
-                    timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
-                    results_dir = os.path.join("captures", "results", date_folder)
-                    os.makedirs(results_dir, exist_ok=True)
-                    main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                    
-                    # Save cut frame (redraw with IN-ZONE only)
-                    cut_frame_clean = redraw_boxes_for_defects(original_frame, defects_in_zone)
-                    cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
-                    cv2.imwrite(cut_path, cut_frame_clean, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    
-                    # Save defect-only image
-                    defect_only_frame = create_defect_only_image(original_frame, defects_in_zone)
-                    defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
-                    cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-                    
-                    # Save individual crops
-                    defects_in_zone = save_individual_defects(
-                        original_frame, 
-                        defects_in_zone,
-                        results_dir, 
-                        timestamp
-                    )
-                    
-                    # 🔥 Save with CLEAN annotated frame
-                    handle_detection_result(
-                        annotated_frame_clean,  # ← Clean version
-                        False, True, "wood_defect",
-                        timestamp,
-                        len(defects_in_zone),
-                        defects_in_zone
-                    )
-                    
-                    # Webhook
-                    if main_loop and ENABLE_WEBHOOK:
-                        webhook_payload = {
-                            "timestamp": datetime.datetime.now().isoformat(),
-                            "image_path": main_image_path,
-                            "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
-                            "total_defects": len(defects_in_zone),
-                            "all_defects": defects_in_zone,
-                            "status": "FAIL",
-                            "capture_type": "auto",
-                            "truck_id": current_truck_id,
-                        }
-                        
-                        if WEBHOOK_PREVIEW_MODE:
-                            preview_webhook(webhook_payload)
-                        
-                        try:
-                            asyncio.run_coroutine_threadsafe(
-                                send_webhook(webhook_payload),
-                                main_loop
-                            )
-                            print(f"✅ Webhook sent ({len(defects_in_zone)} defects)")
-                        except Exception as e:
-                            print(f"❌ Webhook error: {e}")
-                
-                else:  # PASS
-                    print(f"💾 SAVE PASS | FPS: {current_fps:.2f}")
-                    
-                    date_folder, timestamp = handle_detection_result(
-                        annotated_frame,
-                        False, True, "wood_pass",
-                        "", 0, []
-                    )
-                    
-                    main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
-                    
-                    if main_loop and ENABLE_WEBHOOK:
-                        webhook_payload = {
-                            "timestamp": datetime.datetime.now().isoformat(),
-                            "image_path": main_image_path,
-                            "image_cut_path": None,
-                            "total_defects": 0,
-                            "all_defects": [],
-                            "status": "PASS",
-                            "capture_type": "auto",
-                            "truck_id": current_truck_id,
-                        }
-                        
-                        if WEBHOOK_PREVIEW_MODE:
-                            preview_webhook(webhook_payload)
-                        
-                        try:
-                            asyncio.run_coroutine_threadsafe(
-                                send_webhook(webhook_payload),
-                                main_loop
-                            )
-                        except Exception as e:
-                            print(f"❌ Webhook error: {e}")
-                
+            if should_skip:
                 last_save_time = current_time
+                
+                # Redraw with in-zone only
+                stream_frame = redraw_boxes_for_defects(frame.copy(), defects_in_zone)
+                stream_frame = draw_fps_on_frame(stream_frame, current_fps)
+                
+                _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+                
+                if result_queue.full():
+                    try:
+                        result_queue.get_nowait()
+                    except:
+                        pass
+                result_queue.put(buffer.tobytes())
+                continue
+        
+        # SAVE LOGIC (async - don't block)
+        if should_save and status == "FAIL":
+            # Schedule save in background
+            threading.Thread(
+                target=save_detection_async,
+                args=(frame.copy(), defects_in_zone, current_fps),
+                daemon=True
+            ).start()
             
-            # 🔥 Stream with IN-ZONE boxes only
-            stream_frame = redraw_boxes_for_defects(frame.copy(), defects_in_zone)
-            stream_frame = draw_fps_on_frame(stream_frame, current_fps)
-            
-            _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 70])
-            if result_queue.full():
-                try:
-                    result_queue.get_nowait()
-                except:
-                    pass
-            result_queue.put(buffer.tobytes())
+            last_save_time = current_time
+        
+        # Stream (light redraw)
+        stream_frame = redraw_boxes_for_defects(frame.copy(), defects_in_zone)
+        stream_frame = draw_fps_on_frame(stream_frame, current_fps)
+        
+        _, buffer = cv2.imencode(".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 60])
+        
+        if result_queue.full():
+            try:
+                result_queue.get_nowait()
+            except:
+                pass
+        result_queue.put(buffer.tobytes())
 
+
+def save_detection_async(frame, defects_in_zone, current_fps):
+    """Async save to not block detection pipeline"""
+    try:
+        track_ids = [d.get('track_id') for d in defects_in_zone if 'track_id' in d]
+        track_ids_str = str([tid for tid in track_ids if tid is not None])
+        
+        print(f"💾 SAVE FAIL: {len(defects_in_zone)} defect(s), tracks: {track_ids_str} | FPS: {current_fps:.2f}")
+        
+        # Redraw clean
+        annotated_frame_clean = redraw_boxes_for_defects(frame, defects_in_zone)
+        
+        # Paths
+        date_folder = datetime.datetime.now().strftime("%Y-%m-%d")
+        timestamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f")
+        results_dir = os.path.join("captures", "results", date_folder)
+        os.makedirs(results_dir, exist_ok=True)
+        main_image_path = f"captures/results/{date_folder}/{timestamp}_auto.jpg"
+        
+        # Save cut
+        cut_frame_clean = redraw_boxes_for_defects(frame, defects_in_zone)
+        cut_path = os.path.join(results_dir, f"{timestamp}_auto_cut.jpg")
+        cv2.imwrite(cut_path, cut_frame_clean, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        
+        # Save defect-only
+        defect_only_frame = create_defect_only_image(frame, defects_in_zone)
+        defect_only_path = os.path.join(results_dir, f"{timestamp}_auto_defect_only.jpg")
+        cv2.imwrite(defect_only_path, defect_only_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+        
+        # Save individual
+        defects_in_zone = save_individual_defects(
+            frame, 
+            defects_in_zone,
+            results_dir, 
+            timestamp
+        )
+        
+        # Save main
+        handle_detection_result(
+            annotated_frame_clean,
+            False, True, "wood_defect",
+            timestamp,
+            len(defects_in_zone),
+            defects_in_zone
+        )
+        
+        # Webhook
+        if main_loop and ENABLE_WEBHOOK:
+            webhook_payload = {
+                "timestamp": datetime.datetime.now().isoformat(),
+                "image_path": main_image_path,
+                "image_cut_path": f"captures/results/{date_folder}/{timestamp}_auto_cut.jpg",
+                "total_defects": len(defects_in_zone),
+                "all_defects": defects_in_zone,
+                "status": "FAIL",
+                "capture_type": "auto",
+                "truck_id": current_truck_id,
+            }
+            
+            if WEBHOOK_PREVIEW_MODE:
+                preview_webhook(webhook_payload)
+            
+            try:
+                asyncio.run_coroutine_threadsafe(
+                    send_webhook(webhook_payload),
+                    main_loop
+                )
+                print(f"✅ Webhook sent ({len(defects_in_zone)} defects)")
+            except Exception as e:
+                print(f"❌ Webhook error: {e}")
+    except Exception as e:
+        print(f"❌ Save error: {e}")
+        import traceback
+        traceback.print_exc()
+
+
+# ==========================================
+# MAIN ENTRY POINT - START ALL THREADS
+# ==========================================
+def detect_defects():
+    """
+    Main coordinator - starts 3 threads:
+    1. YOLO inference
+    2. Detection processing + drawing
+    3. Streaming handled by generate_frames()
+    """
+    print("🚀 WOOD DEFECT DETECTION (Multi-threaded Pipeline)")
+    print(f"   Source: {SOURCE_TYPE.upper()}")
+    print(f"   Save Mode: {SAVE_MODE.upper()}")
+    print(f"   Detection Zone: {DETECTION_ZONE_END_Y} <= y1 <= {DETECTION_ZONE_START_Y}")
+    
+    # Start threads
+    t1 = threading.Thread(target=yolo_inference_thread, daemon=True)
+    t2 = threading.Thread(target=detection_processing_thread, daemon=True)
+    
+    t1.start()
+    t2.start()
+    
+    print("✅ Detection pipeline started (2 worker threads)")
+    
+    # Keep main thread alive
+    t1.join()
+    t2.join()
 def generate_frames():
     """Generate frames for video streaming"""
     while True:

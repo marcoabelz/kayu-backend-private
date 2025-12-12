@@ -113,7 +113,7 @@ DETECTION_ZONE_CHECK_MODE = os.getenv("DETECTION_ZONE_CHECK_MODE", "top_edge")
 DETECTION_ZONE_Y_START = float(os.getenv("DETECTION_ZONE_Y_START", "0.0"))  # 0% dari atas (full height)
 DETECTION_ZONE_Y_END = float(os.getenv("DETECTION_ZONE_Y_END", "1.0"))  
 DETECTION_ZONE_START_Y = int(os.getenv("DETECTION_ZONE_START_Y", "1350"))
-DETECTION_ZONE_END_Y = int(os.getenv("DETECTION_ZONE_END_Y", "200"))    # 100% dari atas
+DETECTION_ZONE_END_Y = int(os.getenv("DETECTION_ZONE_END_Y", "400"))    # 100% dari atas
 
 # Visualization
 SHOW_DETECTION_ZONE = os.getenv("SHOW_DETECTION_ZONE", "true").lower() == "true"
@@ -179,14 +179,15 @@ if len(model.names) != len(CLASS_NAMES):
     print(f"   Model: {list(model.names.values())}")
 
 # =====================================================
-# CAMERA & THREADING CONFIG
+# 🔥 OPTIMIZED THREADING & QUEUE CONFIG
 # =====================================================
 camera = None
 lock = threading.Lock()
 
-# Queues for frame processing
-frame_queue = queue.Queue(maxsize=10)
-result_queue = queue.Queue(maxsize=5)
+# 🔥 Larger queues for smooth pipeline
+frame_queue = queue.Queue(maxsize=30)      # ↑ 10 → 30 (more buffer)
+detect_queue = queue.Queue(maxsize=20)     # ↑ New queue for detection results
+result_queue = queue.Queue(maxsize=15)     # ↑ 5 → 15 (smooth streaming)
 event_queue = queue.Queue()
 
 # WebSocket clients
@@ -197,3 +198,6 @@ main_loop = None
 
 # Current truck ID
 current_truck_id = None
+
+# 🔥 Performance metrics
+ENABLE_PERF_LOGGING = os.getenv("ENABLE_PERF_LOGGING", "false").lower() == "true"
