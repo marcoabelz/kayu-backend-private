@@ -275,10 +275,10 @@ def create_defect_only_image(original_frame, defects_list):
             x1, y1, x2, y2 = expand_bbox_life_eye((x1, y1, x2, y2), H, W)
         
         # Clamp coordinates
-        x1 = max(0, min(x1, W))
-        x2 = max(0, min(x2, W))
-        y1 = max(0, min(y1, H))
-        y2 = max(0, min(y2, H))
+        x1 = max(0, min(x1 + 50, W))
+        x2 = max(0, min(x2 + 50, W))
+        y1 = max(0, min(y1 + 50, H))
+        y2 = max(0, min(y2 + 50, H))
         
         # Check if horizontal or vertical defect
         is_horizontal = any(label.lower() == h.lower() for h in HORIZONTAL_DEFECT)
