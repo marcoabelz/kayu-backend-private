@@ -12,7 +12,6 @@ load_dotenv()
 # =====================================================
 # SOURCE CONFIGURATION (IMAGE / VIDEO / CAMERA)
 # =====================================================
-# SOURCE_TYPE options: "image", "video", "camera"
 SOURCE_TYPE = os.getenv("SOURCE_TYPE", "camera").lower()
 
 # Source paths
@@ -32,8 +31,6 @@ print(f"📷 SOURCE TYPE: {SOURCE_TYPE.upper()}")
 # =====================================================
 WOOD_MODEL_PATH = str(os.getenv("WOOD_MODEL_PATH", "best_kayu_model.pt"))
 
-# IMPORTANT: Class names harus sesuai dengan training model YOLO
-# Sesuaikan dengan hasil model.names dari model lu
 CLASS_NAMES = ["dead eye", "live eye", "marrow", "pin hole"]
 
 # Defect categories (case-insensitive matching)
@@ -44,15 +41,25 @@ VERTICAL_DEFECT = ["marrow"]
 # DETECTION CONFIG
 # =====================================================
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", "0.5"))
-DEFECT_MINIMUM_SIZE = int(os.getenv("DEFECT_MINIMUM_SIZE", "100"))  # pixels
-SAVE_MODE = os.getenv("SAVE_MODE", "all").lower()  # Options: all, defect_only
+DEFECT_MINIMUM_SIZE = int(os.getenv("DEFECT_MINIMUM_SIZE", "100"))
+SAVE_MODE = os.getenv("SAVE_MODE", "all").lower()
+
+# =====================================================
+# DUPLICATE DETECTION CONFIG
+# =====================================================
+# Position-based duplicate detection
+POSITION_TOLERANCE = int(os.getenv("POSITION_TOLERANCE", "50"))  # pixels
+DUPLICATE_COOLDOWN = float(os.getenv("DUPLICATE_COOLDOWN", "3.0"))  # seconds
+
+# Image source specific: prevent saving same image multiple times
+IMAGE_SOURCE_SAVE_ONCE = os.getenv("IMAGE_SOURCE_SAVE_ONCE", "true").lower() == "true"
 
 # =====================================================
 # VISUALIZATION CONFIG
 # =====================================================
 BORDER_THICKNESS = int(os.getenv("BORDER_THICKNESS", "3"))
-FONT_SCALE = float(os.getenv("FONT_SCALE", "1"))
-FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "2"))
+FONT_SCALE = float(os.getenv("FONT_SCALE", "10.0"))
+FONT_THICKNESS = int(os.getenv("FONT_THICKNESS", "10"))
 
 # =====================================================
 # CAMERA CONFIG
@@ -84,20 +91,46 @@ DESTINATION_UPLOAD = os.getenv("DESTINATION_UPLOAD", "/home/admin-pc/Pictures")
 UPLOAD_HOUR = int(os.getenv("UPLOAD_HOUR", "0"))
 UPLOAD_MINUTE = int(os.getenv("UPLOAD_MINUTE", "0"))
 
-# Tracking config
-TRACK_PERSISTENCE_TIME = float(os.getenv("TRACK_PERSISTENCE_TIME", "5.0"))  
-MOVEMENT_THRESHOLD = int(os.getenv("MOVEMENT_THRESHOLD", "50")) 
-SAVE_COOLDOWN = float(os.getenv("SAVE_COOLDOWN", "3.0"))  
+# Tracking config (for camera source) 
 IOU_THRESHOLD = float(os.getenv("IOU_THRESHOLD", "0.8"))
+
+# =====================================================
+# DETECTION ZONE CONFIG
+# =====================================================
+# Detection zone untuk prevent partial object capture
+# Format: (x_start_percent, x_end_percent, y_start_percent, y_end_percent)
+# Example: (0.2, 0.8, 0.1, 0.9) = zone dari 20%-80% horizontal, 10%-90% vertical
+DETECTION_ZONE_ENABLED = os.getenv("DETECTION_ZONE_ENABLED", "true").lower() == "true"
+
+# Horizontal zone (0.0 - 1.0)
+DETECTION_ZONE_X_START = float(os.getenv("DETECTION_ZONE_X_START", "0.3"))  # 30% dari kiri
+DETECTION_ZONE_X_END = float(os.getenv("DETECTION_ZONE_X_END", "0.7"))      # 70% dari kiri
+
+# Options: "top_edge", "bottom_edge", "center", "full"
+DETECTION_ZONE_CHECK_MODE = os.getenv("DETECTION_ZONE_CHECK_MODE", "top_edge")
+
+# Vertical zone (0.0 - 1.0) 
+DETECTION_ZONE_Y_START = float(os.getenv("DETECTION_ZONE_Y_START", "0.0"))  # 0% dari atas (full height)
+DETECTION_ZONE_Y_END = float(os.getenv("DETECTION_ZONE_Y_END", "1.0"))  
+DETECTION_ZONE_START_Y = int(os.getenv("DETECTION_ZONE_START_Y", "1350"))
+DETECTION_ZONE_END_Y = int(os.getenv("DETECTION_ZONE_END_Y", "400"))    # 100% dari atas
+
+# Visualization
+SHOW_DETECTION_ZONE = os.getenv("SHOW_DETECTION_ZONE", "true").lower() == "true"
+
+print(f"🎯 Detection Zone: {'ENABLED' if DETECTION_ZONE_ENABLED else 'DISABLED'}")
+if DETECTION_ZONE_ENABLED:
+    print(f"   X: {DETECTION_ZONE_X_START*100:.0f}% - {DETECTION_ZONE_X_END*100:.0f}%")
+    print(f"   Y: {DETECTION_ZONE_Y_START*100:.0f}% - {DETECTION_ZONE_Y_END*100:.0f}%")
 
 # =====================================================
 # DEFECT COLORS (BGR format for OpenCV)
 # =====================================================
 DEFECT_COLORS = {
-    "dead eye": (0, 0, 255),        # Bright Red (super kontras di kayu)
-    "live eye": (0, 255, 255),      # Neon Yellow (paling keliatan)
-    "marrow": (0, 255, 0),          # Neon Green (muda, sangat kontras)
-    "pin hole": (255, 0, 255),      # Magenta / Pink Neon (kontras banget)
+    "dead eye": (0, 0, 255),
+    "live eye": (0, 255, 255),
+    "marrow": (0, 255, 0),
+    "pin hole": (255, 0, 255),
 }
 
 # =====================================================
@@ -127,10 +160,9 @@ if not os.path.exists(WOOD_MODEL_PATH):
 
 model = YOLO(WOOD_MODEL_PATH)
 
-# Move to GPU and use half precision for speed
+# Move to GPU
 if device == 'cuda':
     model.to(device)
-    # model.half()  # FP16 untuk inference lebih cepat
     print("🚀 Model running on GPU with FP32")
 else:
     model.to(device)
@@ -138,7 +170,7 @@ else:
 print(f"🔥 Loading YOLO model from: {WOOD_MODEL_PATH}")
 print(f"✅ Model loaded successfully on {device}")
 print(f"📦 Model classes: {model.names}")
-print(f" Detect mode: {SAVE_MODE.upper()}")
+print(f"🎯 Detect mode: {SAVE_MODE.upper()}")
 
 # Verify class names match
 if len(model.names) != len(CLASS_NAMES):
@@ -147,14 +179,15 @@ if len(model.names) != len(CLASS_NAMES):
     print(f"   Model: {list(model.names.values())}")
 
 # =====================================================
-# CAMERA & THREADING CONFIG
+# 🔥 OPTIMIZED THREADING & QUEUE CONFIG
 # =====================================================
 camera = None
 lock = threading.Lock()
 
-# Queues for frame processing
-frame_queue = queue.Queue(maxsize=10)
-result_queue = queue.Queue(maxsize=5)
+# 🔥 Larger queues for smooth pipeline
+frame_queue = queue.Queue(maxsize=30)      # ↑ 10 → 30 (more buffer)
+detect_queue = queue.Queue(maxsize=20)     # ↑ New queue for detection results
+result_queue = queue.Queue(maxsize=15)     # ↑ 5 → 15 (smooth streaming)
 event_queue = queue.Queue()
 
 # WebSocket clients
@@ -165,3 +198,6 @@ main_loop = None
 
 # Current truck ID
 current_truck_id = None
+
+# 🔥 Performance metrics
+ENABLE_PERF_LOGGING = os.getenv("ENABLE_PERF_LOGGING", "false").lower() == "true"

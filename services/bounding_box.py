@@ -123,7 +123,8 @@ def draw_boxes_with_cuts(frame, results, apply_nms=True, iou_threshold=0.8):
         cv2.rectangle(annotated, (x1, y1), (x2, y2), color, BORDER_THICKNESS)
         
         # Text with Track ID
-        text = f"{label} ({score:.2f})"
+        # text = f"ID: {track_id} - {label} ({score:.2f})" #Testing
+        text = f"{label}"
         
         (tw, th), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, FONT_SCALE, FONT_THICKNESS)
         cv2.putText(annotated, text, (x1, y1 - 5),
